@@ -134,20 +134,28 @@ class MusePointerOverlay(Gtk.Window):
 
         self.set_app_paintable(True)
         self.set_decorated(False)
+        self.set_resizable(False)
         self.set_keep_above(True)
         self.set_skip_taskbar_hint(True)
         self.set_skip_pager_hint(True)
         self.set_accept_focus(False)
         self.set_can_focus(False)
+        self.set_size_request(WIN_W, WIN_H)
         self.set_default_size(WIN_W, WIN_H)
+        self.resize(WIN_W, WIN_H)
 
         screen = self.get_screen()
         visual = screen.get_rgba_visual()
         if visual is not None and screen.is_composited():
             self.set_visual(visual)
 
+        css = Gtk.CssProvider()
+        css.load_from_data(b"window, window.background { background-color: transparent; background-image: none; border: none; box-shadow: none; }")
+        self.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
         self.connect("draw", self.on_draw)
         self.connect("realize", self.on_realize)
+        self.connect("map-event", lambda *_: self.on_realize(self))
         self.move(self.mx - PAD, self.my - PAD)
 
         # Idle auto-hide check every 1s (0% CPU overhead)
@@ -177,7 +185,9 @@ class MusePointerOverlay(Gtk.Window):
         self.last_activity = time.time()
         if not self.get_visible():
             self.opacity = 0.0 if self.animations else 1.0
+            self.resize(WIN_W, WIN_H)
             self.show_all()
+            self.move(self.mx - PAD, self.my - PAD)
             if self.animations:
                 self.fade_mode = "in"
                 self.fade_start = time.time()
@@ -326,12 +336,11 @@ class MusePointerOverlay(Gtk.Window):
         return False
 
     def on_draw(self, widget, cr: cairo.Context):
-        cr.set_operator(cairo.OPERATOR_SOURCE)
-        cr.set_source_rgba(0, 0, 0, 0)
+        cr.set_operator(cairo.OPERATOR_CLEAR)
         cr.paint()
 
         if self.opacity <= 0.01:
-            return False
+            return True
 
         cr.set_operator(cairo.OPERATOR_OVER)
         cr.set_line_join(cairo.LINE_JOIN_ROUND)
@@ -424,7 +433,7 @@ class MusePointerOverlay(Gtk.Window):
             pat.set_filter(cairo.FILTER_BEST)
             cr.paint_with_alpha(op)
             cr.restore()
-            return False
+            return True
 
         # 2. Drop shadow offset (0, 4) with soft multi-pass blur
         cr.save()
@@ -483,7 +492,7 @@ class MusePointerOverlay(Gtk.Window):
         cr.stroke()
         cr.restore()
 
-        return False
+        return True
 
 
 def start_ipc_server(win: MusePointerOverlay):
