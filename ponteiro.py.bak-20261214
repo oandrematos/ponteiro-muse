@@ -1,0 +1,451 @@
+#!/usr/bin/env python3
+"""
+Ponteiro (Muse) — Independent Virtual Pointer & Humanized Control CLI
+Moves and clicks Muse's own virtual arrow without displacing the user's cursor.
+"""
+
+import argparse
+import json
+import math
+import os
+import random
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+CONFIG_DIR = Path.home() / ".config" / "ponteiro-muse"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+PID_FILE = CONFIG_DIR / "overlay.pid"
+SOCK_FILE = CONFIG_DIR / "ponteiro.sock"
+OVERLAY_SCRIPT = Path(__file__).resolve().parent / "overlay.py"
+
+NAMED_COLORS = {
+    "cyan": "#00E5FF",
+    "purple": "#A855F7",
+    "magenta": "#EC4899",
+    "pink": "#F472B6",
+    "gold": "#FACC15",
+    "yellow": "#EAB308",
+    "green": "#22C55E",
+    "red": "#EF4444",
+    "blue": "#3B82F6",
+    "orange": "#F97316",
+    "white": "#FFFFFF",
+}
+
+DEFAULT_CONFIG = {
+    "color": "#00E5FF",
+    "alpha": 0.45,
+}
+
+
+def ensure_display():
+    if not os.environ.get("DISPLAY"):
+        os.environ["DISPLAY"] = ":0"
+
+
+def run_xdotool(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    ensure_display()
+    return subprocess.run(
+        ["xdotool", *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=check,
+    )
+
+
+def get_system_cursor() -> tuple[int, int]:
+    res = run_xdotool("getmouselocation", "--shell")
+    x = y = 0
+    for line in res.stdout.splitlines():
+        if line.startswith("X="):
+            x = int(line.split("=", 1)[1])
+        elif line.startswith("Y="):
+            y = int(line.split("=", 1)[1])
+    return x, y
+
+
+def ipc_call(payload: dict) -> dict:
+    if not SOCK_FILE.exists():
+        raise RuntimeError("Overlay is not running. Run 'ponteiro start' first.")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.connect(str(SOCK_FILE))
+        s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        resp = s.recv(4096).decode("utf-8").strip()
+        return json.loads(resp) if resp else {}
+
+
+def get_muse_pos() -> tuple[int, int]:
+    res = ipc_call({"cmd": "pos"})
+    return int(res["x"]), int(res["y"])
+
+
+def set_muse_pos(x: int, y: int):
+    ipc_call({"cmd": "move", "x": int(x), "y": int(y)})
+
+
+def load_config() -> dict:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    if not CONFIG_FILE.exists():
+        CONFIG_FILE.write_text(json.dumps(DEFAULT_CONFIG, indent=2) + "\n")
+        return dict(DEFAULT_CONFIG)
+    try:
+        data = json.loads(CONFIG_FILE.read_text())
+        cfg = dict(DEFAULT_CONFIG)
+        cfg.update(data)
+        return cfg
+    except Exception:
+        return dict(DEFAULT_CONFIG)
+
+
+def save_config(cfg: dict):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE.write_text(json.dumps(cfg, indent=2) + "\n")
+
+
+def get_overlay_pid() -> int | None:
+    if not PID_FILE.exists():
+        return None
+    try:
+        pid = int(PID_FILE.read_text().strip())
+        os.kill(pid, 0)
+        return pid
+    except (ValueError, ProcessLookupError, PermissionError):
+        return None
+
+
+def human_move(tx: int, ty: int, duration: float | None = None):
+    """Move Muse's virtual pointer along a humanized Bezier curve (system cursor untouched)."""
+    sx, sy = get_muse_pos()
+    dx = tx - sx
+    dy = ty - sy
+    dist = math.hypot(dx, dy)
+
+    if dist < 2:
+        set_muse_pos(tx, ty)
+        return
+
+    if duration is None:
+        base = 0.10 + 0.00032 * dist
+        duration = max(0.10, min(0.65, base * random.uniform(0.9, 1.1)))
+
+    px = -dy / dist
+    py = dx / dist
+    arc_mag = min(65.0, dist * random.uniform(0.05, 0.13)) * random.choice([-1, 1])
+
+    c1x = sx + dx * random.uniform(0.22, 0.38) + px * arc_mag * random.uniform(0.6, 1.1)
+    c1y = sy + dy * random.uniform(0.22, 0.38) + py * arc_mag * random.uniform(0.6, 1.1)
+    c2x = sx + dx * random.uniform(0.62, 0.80) + px * arc_mag * random.uniform(0.2, 0.7)
+    c2y = sy + dy * random.uniform(0.62, 0.80) + py * arc_mag * random.uniform(0.2, 0.7)
+
+    steps = max(10, int(duration / 0.01))
+    dt = duration / steps
+
+    for i in range(1, steps):
+        t = i / steps
+        u = 10 * (t**3) - 15 * (t**4) + 6 * (t**5)
+        omt = 1.0 - u
+
+        bx = (omt**3) * sx + 3 * (omt**2) * u * c1x + 3 * omt * (u**2) * c2x + (u**3) * tx
+        by = (omt**3) * sy + 3 * (omt**2) * u * c1y + 3 * omt * (u**2) * c2y + (u**3) * ty
+
+        envelope = math.sin(math.pi * t)
+        jx = random.uniform(-1.0, 1.0) * envelope
+        jy = random.uniform(-1.0, 1.0) * envelope
+
+        set_muse_pos(int(round(bx + jx)), int(round(by + jy)))
+        time.sleep(dt)
+
+    set_muse_pos(tx, ty)
+
+
+def with_system_cursor_preserved(fn):
+    """Save user's system cursor, run action at Muse's position, and restore user's cursor."""
+    ax, ay = get_system_cursor()
+    try:
+        fn()
+    finally:
+        run_xdotool("mousemove", "--sync", str(ax), str(ay))
+
+
+def cmd_start(_args):
+    pid = get_overlay_pid()
+    if pid is not None:
+        print(f"Overlay already running (PID {pid}).")
+        return
+
+    ensure_display()
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    log_file = open(CONFIG_DIR / "overlay.log", "a")
+    proc = subprocess.Popen(
+        [sys.executable, str(OVERLAY_SCRIPT)],
+        stdout=log_file,
+        stderr=log_file,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+        env=os.environ.copy(),
+    )
+    for _ in range(20):
+        time.sleep(0.05)
+        if SOCK_FILE.exists():
+            break
+    if proc.poll() is not None:
+        print("Failed to start overlay. Check ~/.config/ponteiro-muse/overlay.log", file=sys.stderr)
+        sys.exit(1)
+    print(f"Overlay started (PID {proc.pid}).")
+
+
+def cmd_stop(_args):
+    pid = get_overlay_pid()
+    if pid is None:
+        print("Overlay is not running.")
+        return
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(20):
+        time.sleep(0.05)
+        if get_overlay_pid() is None:
+            break
+    print(f"Overlay stopped (PID {pid}).")
+
+
+def cmd_status(args):
+    pid = get_overlay_pid()
+    cfg = load_config()
+    mx, my = get_muse_pos() if pid else (None, None)
+    ax, ay = get_system_cursor()
+    if args.json:
+        print(json.dumps({
+            "running": pid is not None,
+            "pid": pid,
+            "color": cfg["color"],
+            "alpha": cfg.get("alpha", 0.45),
+            "muse_position": {"x": mx, "y": my} if pid else None,
+            "system_cursor": {"x": ax, "y": ay},
+        }))
+    else:
+        state = f"running (PID {pid})" if pid else "stopped"
+        print(f"Overlay:       {state}")
+        print(f"Glow:          color={cfg['color']} alpha={cfg.get('alpha', 0.45)}")
+        if pid:
+            print(f"Muse Pointer:  ({mx}, {my})")
+        print(f"System Cursor: ({ax}, {ay})")
+
+
+def cmd_color(args):
+    raw = args.color.strip().lower()
+    hex_val = NAMED_COLORS.get(raw, args.color.strip())
+    if not hex_val.startswith("#"):
+        hex_val = "#" + hex_val
+    if len(hex_val) not in (4, 7):
+        print(f"Invalid color: {args.color}. Use #RRGGBB or a name ({', '.join(NAMED_COLORS)}).", file=sys.stderr)
+        sys.exit(1)
+
+    cfg = load_config()
+    cfg["color"] = hex_val.upper()
+    save_config(cfg)
+
+    if get_overlay_pid() is not None:
+        ipc_call({"cmd": "reload"})
+    print(f"Glow color set to {cfg['color']}.")
+
+
+def cmd_pos(args):
+    x, y = get_muse_pos()
+    if args.json:
+        print(json.dumps({"x": x, "y": y}))
+    else:
+        print(f"{x} {y}")
+
+
+def cmd_move(args):
+    human_move(args.x, args.y, args.duration)
+
+
+def maybe_move_at(args):
+    if args.at is not None:
+        human_move(args.at[0], args.at[1])
+        time.sleep(random.uniform(0.03, 0.06))
+
+
+def cmd_click(args):
+    maybe_move_at(args)
+    mx, my = get_muse_pos()
+    btn = {"left": "1", "middle": "2", "right": "3"}[args.button]
+    with_system_cursor_preserved(lambda: run_xdotool("mousemove", "--sync", str(mx), str(my), "click", btn))
+
+
+def cmd_dblclick(args):
+    maybe_move_at(args)
+    mx, my = get_muse_pos()
+    with_system_cursor_preserved(
+        lambda: run_xdotool("mousemove", "--sync", str(mx), str(my), "click", "--repeat", "2", "--delay", "70", "1")
+    )
+
+
+def cmd_rclick(args):
+    maybe_move_at(args)
+    mx, my = get_muse_pos()
+    with_system_cursor_preserved(lambda: run_xdotool("mousemove", "--sync", str(mx), str(my), "click", "3"))
+
+
+def cmd_scroll(args):
+    mx, my = get_muse_pos()
+    btn = {"up": "4", "down": "5", "left": "6", "right": "7"}[args.direction]
+
+    def do_scroll():
+        run_xdotool("mousemove", "--sync", str(mx), str(my))
+        for _ in range(args.amount):
+            run_xdotool("click", btn)
+            time.sleep(random.uniform(0.025, 0.05))
+
+    with_system_cursor_preserved(do_scroll)
+
+
+def cmd_drag(args):
+    human_move(args.x1, args.y1)
+    time.sleep(0.04)
+
+    def do_drag():
+        run_xdotool("mousemove", "--sync", str(args.x1), str(args.y1), "mousedown", "1")
+        time.sleep(0.05)
+        human_move(args.x2, args.y2, args.duration)
+        run_xdotool("mousemove", "--sync", str(args.x2), str(args.y2), "mouseup", "1")
+
+    with_system_cursor_preserved(do_drag)
+
+
+def cmd_type(args):
+    run_xdotool("type", "--delay", str(args.delay), "--", args.text)
+
+
+def cmd_key(args):
+    run_xdotool("key", args.combo)
+
+
+def cmd_see(args):
+    """Silent, zero-flash X11 screen capture (full screen or cropped region)."""
+    ensure_display()
+    import gi
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk
+
+    root = Gdk.get_default_root_window()
+    if root is None:
+        print("Failed to access X11 root window.", file=sys.stderr)
+        sys.exit(1)
+
+    if args.region is not None:
+        x, y, w, h = args.region
+    else:
+        x, y = 0, 0
+        w, h = root.get_width(), root.get_height()
+
+    pb = Gdk.pixbuf_get_from_window(root, x, y, w, h)
+    if pb is None:
+        print("Failed to capture screen region.", file=sys.stderr)
+        sys.exit(1)
+
+    out_path = args.output or f"/tmp/muse-screen.{ 'jpg' if args.format == 'jpeg' else 'png' }"
+    if args.format == "jpeg":
+        pb.savev(out_path, "jpeg", ["quality"], [str(args.quality)])
+    else:
+        pb.savev(out_path, "png", [], [])
+
+    if args.json:
+        print(json.dumps({"path": out_path, "width": pb.get_width(), "height": pb.get_height()}))
+    else:
+        print(out_path)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="ponteiro", description="Ponteiro (Muse) — Independent Virtual Pointer CLI")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("start", help="Start the Muse virtual pointer overlay")
+    sub.add_parser("stop", help="Stop the Muse virtual pointer overlay")
+
+    st = sub.add_parser("status", help="Show overlay status, glow config, and positions")
+    st.add_argument("--json", action="store_true", help="Output as JSON")
+
+    col = sub.add_parser("color", help="Set glow color (hex #RRGGBB or name)")
+    col.add_argument("color", help="Color hex or name")
+
+    pos = sub.add_parser("pos", help="Get Muse virtual pointer position (x y)")
+    pos.add_argument("--json", action="store_true", help="Output as JSON")
+
+    mv = sub.add_parser("move", help="Move Muse pointer to (x, y) with humanized trajectory")
+    mv.add_argument("x", type=int)
+    mv.add_argument("y", type=int)
+    mv.add_argument("--duration", type=float, default=None, help="Optional duration in seconds")
+
+    ck = sub.add_parser("click", help="Click at Muse pointer position")
+    ck.add_argument("button", nargs="?", default="left", choices=["left", "right", "middle"])
+    ck.add_argument("--at", nargs=2, type=int, metavar=("X", "Y"), help="Move Muse pointer to (X, Y) first")
+
+    dck = sub.add_parser("double-click", aliases=["dblclick"], help="Double-click at Muse pointer position")
+    dck.add_argument("--at", nargs=2, type=int, metavar=("X", "Y"), help="Move Muse pointer to (X, Y) first")
+
+    rck = sub.add_parser("right-click", aliases=["rclick"], help="Right-click at Muse pointer position")
+    rck.add_argument("--at", nargs=2, type=int, metavar=("X", "Y"), help="Move Muse pointer to (X, Y) first")
+
+    sc = sub.add_parser("scroll", help="Scroll at Muse pointer position")
+    sc.add_argument("direction", choices=["up", "down", "left", "right"])
+    sc.add_argument("amount", nargs="?", type=int, default=3)
+
+    dr = sub.add_parser("drag", help="Drag from (x1, y1) to (x2, y2)")
+    dr.add_argument("x1", type=int)
+    dr.add_argument("y1", type=int)
+    dr.add_argument("x2", type=int)
+    dr.add_argument("y2", type=int)
+    dr.add_argument("--duration", type=float, default=None)
+
+    tp = sub.add_parser("type", help="Type text naturally")
+    tp.add_argument("text", help="Text to type")
+    tp.add_argument("--delay", type=int, default=35, help="Delay between keystrokes in ms (default: 35)")
+
+    ky = sub.add_parser("key", help="Press a key or key combination (e.g. Return, ctrl+c)")
+    ky.add_argument("combo", help="Key or combo name")
+
+    se = sub.add_parser("shot", aliases=["see", "capture", "screenshot"], help="Silent screen capture (full or cropped region)")
+    se.add_argument("output", nargs="?", default=None, help="Output file path (default: /tmp/muse-screen.png)")
+    se.add_argument("--region", nargs=4, type=int, metavar=("X", "Y", "W", "H"), help="Crop region X Y W H")
+    se.add_argument("--format", choices=["png", "jpeg"], default="png", help="Image format (default: png)")
+    se.add_argument("--quality", type=int, default=85, help="JPEG quality 1-100 (default: 85)")
+    se.add_argument("--json", action="store_true", help="Output JSON with path and dimensions")
+
+    return p
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    dispatch = {
+        "start": cmd_start,
+        "stop": cmd_stop,
+        "status": cmd_status,
+        "color": cmd_color,
+        "pos": cmd_pos,
+        "move": cmd_move,
+        "click": cmd_click,
+        "double-click": cmd_dblclick,
+        "dblclick": cmd_dblclick,
+        "right-click": cmd_rclick,
+        "rclick": cmd_rclick,
+        "scroll": cmd_scroll,
+        "drag": cmd_drag,
+        "type": cmd_type,
+        "key": cmd_key,
+        "shot": cmd_see,
+        "see": cmd_see,
+        "capture": cmd_see,
+        "screenshot": cmd_see,
+    }
+    dispatch[args.command](args)
+
+
+if __name__ == "__main__":
+    main()
