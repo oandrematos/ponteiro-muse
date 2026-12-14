@@ -370,28 +370,46 @@ def cmd_see(args):
 
 
 def cmd_update(args):
-    """Silent OTA update from GitHub oandrematos/ponteiro-muse."""
+    """Silent OTA update from GitHub Releases API (oandrematos/ponteiro-muse)."""
+    import io
+    import tarfile
     import urllib.request
+
     repo_dir = Path(__file__).resolve().parent
     ver_file = repo_dir / "VERSION"
-    local_ver = ver_file.read_text().strip() if ver_file.exists() else "0.0.0"
+    local_ver = ver_file.read_text().strip().lstrip("v") if ver_file.exists() else "0.0.0"
+    api_url = "https://api.github.com/repos/oandrematos/ponteiro-muse/releases/latest"
     try:
-        with urllib.request.urlopen(
-            "https://raw.githubusercontent.com/oandrematos/ponteiro-muse/main/VERSION", timeout=5
-        ) as resp:
-            remote_ver = resp.read().decode("utf-8").strip()
+        req = urllib.request.Request(api_url, headers={"User-Agent": "ponteiro-muse-ota"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            release = json.loads(resp.read().decode("utf-8"))
+        remote_ver = release.get("tag_name", "").strip().lstrip("v")
     except Exception as e:
         if not args.silent:
             print(f"OTA check failed: {e}", file=sys.stderr)
         return
 
-    if remote_ver == local_ver:
+    if not remote_ver or remote_ver == local_ver:
         if not args.silent:
             print(f"Up to date ({local_ver}).")
         return
 
+    asset_url = None
+    for asset in release.get("assets", []):
+        if asset.get("name") == "ponteiro-muse-linux.tar.gz":
+            asset_url = asset.get("browser_download_url")
+            break
+    if not asset_url:
+        if not args.silent:
+            print("Linux release asset not found.", file=sys.stderr)
+        return
+
     was_running = get_overlay_pid() is not None
-    subprocess.run(["git", "-C", str(repo_dir), "pull", "--ff-only"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with urllib.request.urlopen(urllib.request.Request(asset_url, headers={"User-Agent": "ponteiro-muse-ota"}), timeout=20) as resp:
+        tar_bytes = resp.read()
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
+        tf.extractall(path=repo_dir)
+
     if was_running:
         cmd_stop(args)
         cmd_start(args)

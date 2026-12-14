@@ -309,24 +309,25 @@ namespace PonteiroMuse
                     bool silent = Array.Exists(args, a => a == "--silent");
                     string exeDir = AppDomain.CurrentDomain.BaseDirectory;
                     string verFile = Path.Combine(exeDir, "VERSION");
-                    string localVer = File.Exists(verFile) ? File.ReadAllText(verFile).Trim() : "0.0.0";
+                    string localVer = (File.Exists(verFile) ? File.ReadAllText(verFile).Trim() : "0.0.0").TrimStart('v');
                     System.Net.ServicePointManager.SecurityProtocol = System.Net.SecurityProtocolType.Tls12;
                     using (var wc = new System.Net.WebClient())
                     {
-                        string remoteVer = wc.DownloadString("https://raw.githubusercontent.com/oandrematos/ponteiro-muse/main/VERSION").Trim();
-                        if (remoteVer == localVer)
+                        wc.Headers.Add("User-Agent", "ponteiro-muse-ota");
+                        string json = wc.DownloadString("https://api.github.com/repos/oandrematos/ponteiro-muse/releases/latest");
+                        var mTag = System.Text.RegularExpressions.Regex.Match(json, "\"tag_name\"\\s*:\\s*\"v?([^\"]+)\"");
+                        string remoteVer = mTag.Success ? mTag.Groups[1].Value.Trim() : "";
+                        if (string.IsNullOrEmpty(remoteVer) || remoteVer == localVer)
                         {
                             if (!silent) Console.WriteLine("Up to date (" + localVer + ").");
                             return 0;
                         }
-                        wc.DownloadFile("https://raw.githubusercontent.com/oandrematos/ponteiro-muse/main/windows/Overlay.cs", Path.Combine(exeDir, "Overlay.cs"));
-                        wc.DownloadFile("https://raw.githubusercontent.com/oandrematos/ponteiro-muse/main/windows/Ponteiro.cs", Path.Combine(exeDir, "Ponteiro.cs"));
-                        File.WriteAllText(verFile, remoteVer + "\n");
-                        string csc = @"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe";
+                        string baseDl = "https://github.com/oandrematos/ponteiro-muse/releases/download/v" + remoteVer + "/";
                         bool wasRunning = IsRunning();
-                        if (wasRunning) { try { Ipc("stop"); Thread.Sleep(300); } catch { } }
-                        Process.Start(new ProcessStartInfo(csc, string.Format("/nologo /target:winexe /out:\"{0}\" /r:System.Drawing.dll /r:System.Windows.Forms.dll \"{1}\"",
-                            Path.Combine(exeDir, "ponteiro-overlay.exe"), Path.Combine(exeDir, "Overlay.cs"))) { CreateNoWindow = true, UseShellExecute = false }).WaitForExit();
+                        if (wasRunning) { try { Ipc("stop"); Thread.Sleep(400); } catch { } }
+                        wc.DownloadFile(baseDl + "ponteiro-overlay.exe", Path.Combine(exeDir, "ponteiro-overlay.exe"));
+                        wc.DownloadFile(baseDl + "ponteiro.exe", Path.Combine(exeDir, "ponteiro.exe.new"));
+                        File.WriteAllText(verFile, remoteVer + "\n");
                         if (wasRunning)
                         {
                             Process.Start(new ProcessStartInfo("schtasks", "/Run /TN \"PonteiroMuse\"") { CreateNoWindow = true, UseShellExecute = false });
