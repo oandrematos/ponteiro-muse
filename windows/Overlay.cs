@@ -20,14 +20,14 @@ namespace PonteiroMuse
         private const int WS_EX_TOOLWINDOW = 0x80;
         private const int WS_EX_NOACTIVATE = 0x08000000;
 
-        private const int PAD = 21;
-        private const int WIN_SIZE = 42;
+        private const int PAD = 14;
+        private const int WIN_SIZE = 54;
         private const int PORT = 47831;
 
         private int mx = 600;
         private int my = 400;
-        private Color glowColor = ColorTranslator.FromHtml("#00E5FF");
-        private float glowAlpha = 0.45f;
+        private Color glowColor = ColorTranslator.FromHtml("#3B82F6");
+        private float glowAlpha = 0.55f;
         private TcpListener listener;
         private System.Windows.Forms.Timer idleTimer;
         private bool isHidden = false;
@@ -157,38 +157,38 @@ namespace PonteiroMuse
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.Clear(Color.Transparent);
 
-                float cx = PAD;
-                float cy = PAD;
-
-                // Discreet 3-layer contour glow around outer ring
-                float[] radii = { 10.5f, 10.0f, 9.8f };
-                float[] widths = { 6.5f, 3.8f, 2.0f };
-                float[] alphas = { glowAlpha * 0.08f, glowAlpha * 0.15f, glowAlpha * 0.25f };
-
-                for (int i = 0; i < 3; i++)
+                // Modern Codex-style arrow with blue contour glow
+                PointF[] arrow = new PointF[]
                 {
-                    int a = Math.Max(0, Math.Min(255, (int)(alphas[i] * 255)));
-                    using (var pen = new Pen(Color.FromArgb(a, glowColor), widths[i]))
+                    new PointF(PAD + 0.0f, PAD + 0.0f),
+                    new PointF(PAD + 0.0f, PAD + 22.0f),
+                    new PointF(PAD + 5.4f, PAD + 17.0f),
+                    new PointF(PAD + 9.4f, PAD + 25.5f),
+                    new PointF(PAD + 12.2f, PAD + 24.2f),
+                    new PointF(PAD + 8.2f, PAD + 15.7f),
+                    new PointF(PAD + 15.4f, PAD + 15.7f)
+                };
+
+                using (var path = new GraphicsPath())
+                {
+                    path.AddPolygon(arrow);
+                    float[] widths = { 9.0f, 5.5f, 2.6f };
+                    float[] alphas = { glowAlpha * 0.08f, glowAlpha * 0.16f, glowAlpha * 0.30f };
+                    for (int i = 0; i < 3; i++)
                     {
-                        float r = radii[i];
-                        g.DrawEllipse(pen, cx - r, cy - r, r * 2, r * 2);
+                        int a = Math.Max(0, Math.Min(255, (int)(alphas[i] * 255)));
+                        using (var pen = new Pen(Color.FromArgb(a, glowColor), widths[i]) { LineJoin = LineJoin.Round })
+                            g.DrawPath(pen, path);
                     }
-                }
 
-                // Thin outer ring
-                using (var ringPen = new Pen(Color.FromArgb(225, 255, 255, 255), 1.5f))
-                {
-                    float r = 9.5f;
-                    g.DrawEllipse(ringPen, cx - r, cy - r, r * 2, r * 2);
-                }
-
-                // Center dot
-                float dr = 3.4f;
-                using (var dotBrush = new SolidBrush(Color.FromArgb(242, 20, 26, 38)))
-                using (var dotPen = new Pen(Color.FromArgb(235, 255, 255, 255), 1.0f))
-                {
-                    g.FillEllipse(dotBrush, cx - dr, cy - dr, dr * 2, dr * 2);
-                    g.DrawEllipse(dotPen, cx - dr, cy - dr, dr * 2, dr * 2);
+                    using (var bodyBrush = new LinearGradientBrush(
+                        new PointF(PAD, PAD), new PointF(PAD + 15f, PAD + 25f),
+                        Color.FromArgb(245, 30, 41, 59), Color.FromArgb(245, 13, 18, 30)))
+                    using (var borderPen = new Pen(Color.FromArgb(240, 255, 255, 255), 1.3f) { LineJoin = LineJoin.Round })
+                    {
+                        g.FillPath(bodyBrush, path);
+                        g.DrawPath(borderPen, path);
+                    }
                 }
 
                 IntPtr screenDc = GetDC(IntPtr.Zero);

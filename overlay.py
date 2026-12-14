@@ -25,14 +25,14 @@ PID_FILE = CONFIG_DIR / "overlay.pid"
 SOCK_FILE = CONFIG_DIR / "ponteiro.sock"
 
 DEFAULT_CONFIG = {
-    "color": "#00E5FF",
-    "alpha": 0.45,
+    "color": "#3B82F6",
+    "alpha": 0.55,
 }
 
-# Pointer center offset inside the transparent window
-PAD = 21
-WIN_W = 42
-WIN_H = 42
+# Arrow tip offset inside the transparent window
+PAD = 14
+WIN_W = 54
+WIN_H = 54
 
 
 def hex_to_rgb(hex_color: str) -> tuple[float, float, float]:
@@ -144,37 +144,43 @@ class MusePointerOverlay(Gtk.Window):
         cr.paint()
 
         cr.set_operator(cairo.OPERATOR_OVER)
-        cx = float(PAD)
-        cy = float(PAD)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+
         r, g, b = self.rgb
         a = self.alpha
 
-        # Discreet glow around the outer ring
-        for radius, width, pass_alpha in [
-            (10.5, 6.5, a * 0.07),
-            (10.0, 3.8, a * 0.14),
-            (9.8, 2.0, a * 0.24),
-        ]:
+        def trace_arrow():
+            pts = [
+                (0.0, 0.0),
+                (0.0, 22.0),
+                (5.4, 17.0),
+                (9.4, 25.5),
+                (12.2, 24.2),
+                (8.2, 15.7),
+                (15.4, 15.7),
+            ]
             cr.new_path()
-            cr.arc(cx, cy, radius, 0, 2 * 3.141592653589793)
+            cr.move_to(PAD + pts[0][0], PAD + pts[0][1])
+            for px, py in pts[1:]:
+                cr.line_to(PAD + px, PAD + py)
+            cr.close_path()
+
+        for width, pass_alpha in [(9.0, a * 0.08), (5.5, a * 0.16), (2.6, a * 0.30)]:
+            trace_arrow()
             cr.set_source_rgba(r, g, b, pass_alpha)
             cr.set_line_width(width)
             cr.stroke()
 
-        # Outer ring (Sunity / Modern dot-and-ring style)
-        cr.new_path()
-        cr.arc(cx, cy, 9.5, 0, 2 * 3.141592653589793)
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.88)
-        cr.set_line_width(1.5)
-        cr.stroke()
-
-        # Center dot
-        cr.new_path()
-        cr.arc(cx, cy, 3.4, 0, 2 * 3.141592653589793)
-        cr.set_source_rgba(0.08, 0.10, 0.15, 0.95)
+        trace_arrow()
+        grad = cairo.LinearGradient(PAD, PAD, PAD + 15.0, PAD + 25.0)
+        grad.add_color_stop_rgba(0.0, 0.12, 0.16, 0.24, 0.96)
+        grad.add_color_stop_rgba(1.0, 0.05, 0.07, 0.12, 0.96)
+        cr.set_source(grad)
         cr.fill_preserve()
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.92)
-        cr.set_line_width(1.0)
+
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.94)
+        cr.set_line_width(1.3)
         cr.stroke()
 
         return False
