@@ -20,7 +20,24 @@ CONFIG_DIR = Path.home() / ".config" / "ponteiro-muse"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 PID_FILE = CONFIG_DIR / "overlay.pid"
 SOCK_FILE = CONFIG_DIR / "ponteiro.sock"
+LOCK_FILE = CONFIG_DIR / "locked"
+OVERRIDE_FILE = CONFIG_DIR / "override.json"
+RATE_FILE = CONFIG_DIR / "rate.json"
+LOG_FILE = CONFIG_DIR / "actions.jsonl"
 OVERLAY_SCRIPT = Path(__file__).resolve().parent / "overlay.py"
+VERSION_FILE = Path(__file__).resolve().parent / "VERSION"
+
+SENSITIVE_KEYS = {
+    "ctrl+alt+del",
+    "ctrl+alt+delete",
+    "alt+f4",
+    "super+l",
+    "ctrl+alt+backspace",
+    "win+r",
+}
+OVERRIDE_COOLDOWN_SEC = 10.0
+RATE_LIMIT_MAX_PER_SEC = 20
+DEFAULT_BLOCKED_TITLES = ["1password", "bitwarden", "keepass", "lastpass", "uac"]
 
 NAMED_COLORS = {
     "cyan": "#00E5FF",
@@ -118,9 +135,90 @@ def get_overlay_pid() -> int | None:
         return None
 
 
+def is_locked() -> bool:
+    return LOCK_FILE.exists()
+
+
+def get_override_remaining() -> float:
+    if not OVERRIDE_FILE.exists():
+        return 0.0
+    try:
+        data = json.loads(OVERRIDE_FILE.read_text())
+        rem = float(data.get("until", 0.0)) - time.time()
+        return max(0.0, rem)
+    except Exception:
+        return 0.0
+
+
+def set_override_cooldown(seconds: float = OVERRIDE_COOLDOWN_SEC):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    OVERRIDE_FILE.write_text(json.dumps({"until": time.time() + seconds}) + "\n")
+
+
+def check_rate_limit():
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    stamps = []
+    if RATE_FILE.exists():
+        try:
+            stamps = [float(t) for t in json.loads(RATE_FILE.read_text()) if now - float(t) < 1.0]
+        except Exception:
+            stamps = []
+    if len(stamps) >= RATE_LIMIT_MAX_PER_SEC:
+        print("guardrail_blocked: rate_limit", file=sys.stderr)
+        sys.exit(4)
+    stamps.append(now)
+    RATE_FILE.write_text(json.dumps(stamps))
+
+
+def get_active_window_title() -> str:
+    try:
+        res = run_xdotool("getactivewindow", "getwindowname", check=False)
+        return res.stdout.strip()
+    except Exception:
+        return ""
+
+
+def enforce_scope(tx: int | None = None, ty: int | None = None, check_window: bool = True, readonly_flag: bool = False):
+    cfg = load_config()
+    if readonly_flag or bool(cfg.get("read_only", False)):
+        print("scope_denied: read_only mode", file=sys.stderr)
+        sys.exit(5)
+    bounds = cfg.get("allowed_bounds")
+    if bounds and tx is not None and ty is not None:
+        bx = int(bounds.get("x", 0))
+        by = int(bounds.get("y", 0))
+        bw = int(bounds.get("w", 999999))
+        bh = int(bounds.get("h", 999999))
+        if not (bx <= tx < bx + bw and by <= ty < by + bh):
+            print(f"scope_denied: ({tx}, {ty}) outside allowed_bounds", file=sys.stderr)
+            sys.exit(5)
+    if check_window:
+        blocked = cfg.get("blocked_titles", DEFAULT_BLOCKED_TITLES)
+        if blocked:
+            title = get_active_window_title().lower()
+            for pat in blocked:
+                if pat and str(pat).lower() in title:
+                    print(f"scope_denied: blocked window '{title}'", file=sys.stderr)
+                    sys.exit(5)
+
+
+def enforce_guardrails(check_rate: bool = True):
+    if is_locked():
+        print("blocked: locked", file=sys.stderr)
+        sys.exit(3)
+    rem = get_override_remaining()
+    if rem > 0:
+        print(f"override_active: {rem:.1f}s remaining", file=sys.stderr)
+        sys.exit(2)
+    if check_rate:
+        check_rate_limit()
+
+
 def human_move(tx: int, ty: int, duration: float | None = None):
     """Move Muse's virtual pointer along a humanized Bezier curve (system cursor untouched)."""
     sx, sy = get_muse_pos()
+    ax0, ay0 = get_system_cursor()
     dx = tx - sx
     dy = ty - sy
     dist = math.hypot(dx, dy)
@@ -146,6 +244,12 @@ def human_move(tx: int, ty: int, duration: float | None = None):
     dt = duration / steps
 
     for i in range(1, steps):
+        ax, ay = get_system_cursor()
+        if math.hypot(ax - ax0, ay - ay0) > 8.0:
+            set_override_cooldown()
+            print("override_active: human mouse movement detected", file=sys.stderr)
+            sys.exit(2)
+
         t = i / steps
         u = 10 * (t**3) - 15 * (t**4) + 6 * (t**5)
         omt = 1.0 - u
@@ -294,6 +398,9 @@ def cmd_status(args):
             "pid": pid,
             "color": cfg["color"],
             "alpha": cfg.get("alpha", 0.45),
+            "locked": is_locked(),
+            "override_remaining": round(get_override_remaining(), 2),
+            "read_only": bool(cfg.get("read_only", False)),
             "muse_position": {"x": mx, "y": my} if pid else None,
             "system_cursor": {"x": ax, "y": ay},
         }))
@@ -333,18 +440,23 @@ def cmd_pos(args):
 
 
 def cmd_move(args):
+    enforce_guardrails()
+    enforce_scope(args.x, args.y, check_window=False, readonly_flag=args.readonly)
     human_move(args.x, args.y, args.duration)
 
 
 def maybe_move_at(args):
     if args.at is not None:
+        enforce_scope(args.at[0], args.at[1], check_window=False, readonly_flag=args.readonly)
         human_move(args.at[0], args.at[1])
         time.sleep(random.uniform(0.03, 0.06))
 
 
 def cmd_click(args):
+    enforce_guardrails()
     maybe_move_at(args)
     mx, my = get_muse_pos()
+    enforce_scope(mx, my, check_window=True, readonly_flag=args.readonly)
     btn = {"left": 1, "middle": 2, "right": 3}[args.button]
     try:
         ipc_call({"cmd": "click", "kind": "right" if btn == 3 else "left"})
@@ -354,8 +466,10 @@ def cmd_click(args):
 
 
 def cmd_dblclick(args):
+    enforce_guardrails()
     maybe_move_at(args)
     mx, my = get_muse_pos()
+    enforce_scope(mx, my, check_window=True, readonly_flag=args.readonly)
     try:
         ipc_call({"cmd": "click", "kind": "double"})
     except Exception:
@@ -364,8 +478,10 @@ def cmd_dblclick(args):
 
 
 def cmd_rclick(args):
+    enforce_guardrails()
     maybe_move_at(args)
     mx, my = get_muse_pos()
+    enforce_scope(mx, my, check_window=True, readonly_flag=args.readonly)
     try:
         ipc_call({"cmd": "click", "kind": "right"})
     except Exception:
@@ -374,7 +490,9 @@ def cmd_rclick(args):
 
 
 def cmd_scroll(args):
+    enforce_guardrails()
     mx, my = get_muse_pos()
+    enforce_scope(mx, my, check_window=True, readonly_flag=args.readonly)
     btn = {"up": 4, "down": 5, "left": 6, "right": 7}[args.direction]
     try:
         ipc_call({"cmd": "scroll", "direction": args.direction})
@@ -386,6 +504,9 @@ def cmd_scroll(args):
 
 
 def cmd_drag(args):
+    enforce_guardrails()
+    enforce_scope(args.x1, args.y1, check_window=True, readonly_flag=args.readonly)
+    enforce_scope(args.x2, args.y2, check_window=False, readonly_flag=args.readonly)
     human_move(args.x1, args.y1)
     time.sleep(0.04)
 
@@ -399,11 +520,32 @@ def cmd_drag(args):
 
 
 def cmd_type(args):
+    enforce_guardrails()
+    enforce_scope(check_window=True, readonly_flag=args.readonly)
     run_xdotool("type", "--delay", str(args.delay), "--", args.text)
 
 
 def cmd_key(args):
+    enforce_guardrails()
+    enforce_scope(check_window=True, readonly_flag=args.readonly)
+    if args.combo.strip().lower() in SENSITIVE_KEYS and not args.confirm:
+        print(f"guardrail_blocked: sensitive key '{args.combo}' requires --confirm", file=sys.stderr)
+        sys.exit(4)
     run_xdotool("key", args.combo)
+
+
+def cmd_lock(_args):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    LOCK_FILE.write_text(str(time.time()) + "\n")
+    print("Locked (kill-switch active).")
+
+
+def cmd_unlock(_args):
+    if LOCK_FILE.exists():
+        LOCK_FILE.unlink()
+    if OVERRIDE_FILE.exists():
+        OVERRIDE_FILE.unlink()
+    print("Unlocked.")
 
 
 def cmd_see(args):
@@ -463,6 +605,65 @@ def cmd_style(args):
     print(f"Style set to {cfg['style']}.")
 
 
+def log_action(cmd: str, args_dict: dict, outcome: str, reason: str, duration_ms: int):
+    if cmd == "logs":
+        return
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > 5 * 1024 * 1024:
+            rot = LOG_FILE.with_suffix(".jsonl.1")
+            if rot.exists():
+                rot.unlink()
+            LOG_FILE.rename(rot)
+        safe_args = dict(args_dict)
+        if cmd == "type" and "text" in safe_args and safe_args["text"] is not None:
+            safe_args["text"] = f"***(len={len(str(safe_args['text']))})"
+        try:
+            mx, my = get_muse_pos()
+            mpos = {"x": mx, "y": my}
+        except Exception:
+            mpos = None
+        try:
+            ax, ay = get_system_cursor()
+            spos = {"x": ax, "y": ay}
+        except Exception:
+            spos = None
+        ver = VERSION_FILE.read_text().strip() if VERSION_FILE.exists() else "1.1.0"
+        entry = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "host": os.uname().nodename,
+            "os": "linux",
+            "version": ver,
+            "cmd": cmd,
+            "args": safe_args,
+            "muse_pos": mpos,
+            "system_cursor": spos,
+            "outcome": outcome,
+            "reason": reason,
+            "duration_ms": duration_ms,
+        }
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def cmd_logs(args):
+    if not LOG_FILE.exists():
+        print("[]" if args.json else "No logs yet.")
+        return
+    lines = LOG_FILE.read_text(encoding="utf-8").splitlines()[-args.tail :]
+    if args.json:
+        print("\n".join(lines))
+    else:
+        for l in lines:
+            try:
+                d = json.loads(l)
+                print(f"[{d.get('ts')}] {d.get('cmd')} -> {d.get('outcome')} ({d.get('duration_ms')}ms) {d.get('reason','')}")
+            except Exception:
+                print(l)
+
+
 def cmd_update(args):
     """Silent OTA update from GitHub Releases API (oandrematos/ponteiro-muse)."""
     import io
@@ -513,6 +714,7 @@ def cmd_update(args):
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ponteiro", description="Ponteiro (Muse) — Independent Virtual Pointer CLI")
+    p.add_argument("--readonly", action="store_true", help="Run in read-only mode (blocks all input actions)")
     sub = p.add_subparsers(dest="command", required=True)
 
     sub.add_parser("start", help="Start the Muse virtual pointer overlay")
@@ -559,6 +761,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     ky = sub.add_parser("key", help="Press a key or key combination (e.g. Return, ctrl+c)")
     ky.add_argument("combo", help="Key or combo name")
+    ky.add_argument("--confirm", action="store_true", help="Confirm sensitive key combination")
+
+    sub.add_parser("lock", help="Activate instant kill-switch lock")
+    sub.add_parser("unlock", help="Release kill-switch lock and override cooldown")
+
+    lg = sub.add_parser("logs", help="Show structured action logs (actions.jsonl)")
+    lg.add_argument("--tail", type=int, default=20, help="Number of recent entries (default: 20)")
+    lg.add_argument("--json", action="store_true", help="Output raw JSONL")
 
     se = sub.add_parser("shot", aliases=["see", "capture", "screenshot"], help="Silent screen capture (full or cropped region)")
     se.add_argument("output", nargs="?", default=None, help="Output file path (default: /tmp/muse-screen.png)")
@@ -596,6 +806,8 @@ def main():
         "drag": cmd_drag,
         "type": cmd_type,
         "key": cmd_key,
+        "lock": cmd_lock,
+        "unlock": cmd_unlock,
         "shot": cmd_see,
         "see": cmd_see,
         "capture": cmd_see,
@@ -603,8 +815,24 @@ def main():
         "update": cmd_update,
         "config": cmd_config,
         "style": cmd_style,
+        "logs": cmd_logs,
     }
-    dispatch[args.command](args)
+    t0 = time.time()
+    args_dict = {k: v for k, v in vars(args).items() if k != "command"}
+    outcome, reason = "ok", ""
+    try:
+        dispatch[args.command](args)
+    except SystemExit as e:
+        code = int(e.code) if isinstance(e.code, int) else 1
+        outcome = "override" if code == 2 else ("blocked" if code in (3, 4, 5) else ("ok" if code == 0 else "error"))
+        reason = f"exit_{code}"
+        raise
+    except Exception as e:
+        outcome, reason = "error", str(e)
+        raise
+    finally:
+        dur = int((time.time() - t0) * 1000)
+        log_action(args.command, args_dict, outcome, reason, dur)
 
 
 if __name__ == "__main__":

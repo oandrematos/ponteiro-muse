@@ -85,6 +85,12 @@ namespace PonteiroMuse
         [DllImport("user32.dll")]
         private static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);
 
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool UpdateLayeredWindow(
             IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize,
@@ -698,6 +704,14 @@ namespace PonteiroMuse
                                 writer.WriteLine("OK");
                             }
                             else if (cmd == "pos") { writer.WriteLine(mx + " " + my); }
+                            else if (cmd == "syspos") { POINT p; GetCursorPos(out p); writer.WriteLine(p.X + " " + p.Y); }
+                            else if (cmd == "wininfo")
+                            {
+                                var sb = new StringBuilder(512);
+                                IntPtr fw = GetForegroundWindow();
+                                if (fw != IntPtr.Zero) GetWindowText(fw, sb, sb.Capacity);
+                                writer.WriteLine(sb.ToString().Replace("\r", " ").Replace("\n", " "));
+                            }
                             else if (cmd == "reload") { BeginInvoke((Action)(() => { LoadConfig(); RenderLayered(); })); writer.WriteLine("OK"); }
                             else if (cmd == "stop") { writer.WriteLine("OK"); BeginInvoke((Action)(() => Close())); break; }
                             else if (cmd == "shot" && parts.Length >= 7)

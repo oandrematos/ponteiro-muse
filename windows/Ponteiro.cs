@@ -187,6 +187,14 @@ namespace PonteiroMuse
             "ponteiro-muse"
         );
         private static readonly string ConfigFile = Path.Combine(ConfigDir, "config.txt");
+        private static readonly string LockFile = Path.Combine(ConfigDir, "locked");
+        private static readonly string OverrideFile = Path.Combine(ConfigDir, "override.txt");
+        private static readonly string RateFile = Path.Combine(ConfigDir, "rate.txt");
+        private static readonly string LogFile = Path.Combine(ConfigDir, "actions.jsonl");
+        private static readonly HashSet<string> SensitiveKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "ctrl+alt+del", "ctrl+alt+delete", "alt+f4", "super+l", "ctrl+alt+backspace", "win+r", "%{F4}", "^%{DEL}", "^{ESC}"
+        };
 
         private static readonly Dictionary<string, string> NamedColors = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -220,6 +228,42 @@ namespace PonteiroMuse
         private const uint MOUSEEVENTF_WHEEL = 0x0800;
         private const uint MOUSEEVENTF_HWHEEL = 0x01000;
 
+        private static void LogAction(string cmd, string[] rawArgs, int exitCode, string reason, long durMs)
+        {
+            if (cmd == "logs") return;
+            try
+            {
+                Directory.CreateDirectory(ConfigDir);
+                if (File.Exists(LogFile) && new FileInfo(LogFile).Length > 5 * 1024 * 1024)
+                {
+                    string rot = LogFile + ".1";
+                    if (File.Exists(rot)) File.Delete(rot);
+                    File.Move(LogFile, rot);
+                }
+                string safeArgs = "";
+                if (rawArgs != null && rawArgs.Length > 1)
+                {
+                    var parts = new List<string>();
+                    for (int i = 1; i < rawArgs.Length; i++)
+                        parts.Add(cmd == "type" && i == 1 ? "***(len=" + rawArgs[i].Length + ")" : rawArgs[i].Replace("\"", "'"));
+                    safeArgs = string.Join(" ", parts);
+                }
+                string outcome = exitCode == 0 ? "ok" : (exitCode == 2 ? "override" : (exitCode == 3 || exitCode == 4 || exitCode == 5 ? "blocked" : "error"));
+                string ts = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
+                string host = Environment.MachineName;
+                string verFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "VERSION");
+                string ver = File.Exists(verFile) ? File.ReadAllText(verFile).Trim() : "1.1.0";
+                string mpJson = "null";
+                try { var mp = GetMusePos(); mpJson = string.Format("{{\"x\":{0},\"y\":{1}}}", mp.Item1, mp.Item2); } catch { }
+                var sp = GetSysPos();
+                string line = string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                    "{{\"ts\":\"{0}\",\"host\":\"{1}\",\"os\":\"windows\",\"version\":\"{2}\",\"cmd\":\"{3}\",\"args\":\"{4}\",\"muse_pos\":{5},\"system_cursor\":{{\"x\":{6},\"y\":{7}}},\"outcome\":\"{8}\",\"reason\":\"{9}\",\"duration_ms\":{10}}}",
+                    ts, host, ver, cmd, safeArgs.Replace("\\", "\\\\"), mpJson, sp.Item1, sp.Item2, outcome, reason, durMs);
+                File.AppendAllText(LogFile, line + "\n", Encoding.UTF8);
+            }
+            catch { }
+        }
+
         private static string Ipc(string cmd)
         {
             using (var client = new TcpClient("127.0.0.1", PORT))
@@ -244,13 +288,130 @@ namespace PonteiroMuse
             return Tuple.Create(int.Parse(parts[0]), int.Parse(parts[1]));
         }
 
-        private static void HumanMove(int tx, int ty, double? durationOpt = null)
+        private static Tuple<int, int> GetSysPos()
+        {
+            try
+            {
+                var p = Ipc("syspos").Trim().Split(' ');
+                if (p.Length >= 2) return Tuple.Create(int.Parse(p[0]), int.Parse(p[1]));
+            }
+            catch { }
+            POINT sys; GetCursorPos(out sys);
+            return Tuple.Create(sys.X, sys.Y);
+        }
+
+        private static double GetOverrideRemaining()
+        {
+            if (!File.Exists(OverrideFile)) return 0.0;
+            try
+            {
+                long untilMs = long.Parse(File.ReadAllText(OverrideFile).Trim());
+                long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                return Math.Max(0.0, (untilMs - nowMs) / 1000.0);
+            }
+            catch { return 0.0; }
+        }
+
+        private static void SetOverrideCooldown(int sec = 10)
+        {
+            Directory.CreateDirectory(ConfigDir);
+            long untilMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + sec * 1000L;
+            File.WriteAllText(OverrideFile, untilMs.ToString());
+        }
+
+        private static int EnforceScope(int? tx, int? ty, bool checkWindow, bool readonlyFlag)
+        {
+            bool ro = readonlyFlag;
+            string bounds = null;
+            string blockedCsv = "1password,bitwarden,keepass,lastpass,uac";
+            if (File.Exists(ConfigFile))
+            {
+                foreach (var l in File.ReadAllLines(ConfigFile))
+                {
+                    var p = l.Split(new[] { '=' }, 2);
+                    if (p.Length != 2) continue;
+                    string k = p[0].Trim().ToLowerInvariant(), v = p[1].Trim();
+                    if (k == "read_only" && (v.ToLowerInvariant() == "true" || v == "1")) ro = true;
+                    else if (k == "allowed_bounds" && !string.IsNullOrEmpty(v)) bounds = v;
+                    else if (k == "blocked_titles") blockedCsv = v;
+                }
+            }
+            if (ro) { Console.Error.WriteLine("scope_denied: read_only mode"); return 5; }
+            if (bounds != null && tx.HasValue && ty.HasValue)
+            {
+                var bp = bounds.Split(',');
+                if (bp.Length == 4)
+                {
+                    int bx = int.Parse(bp[0]), by = int.Parse(bp[1]), bw = int.Parse(bp[2]), bh = int.Parse(bp[3]);
+                    if (tx.Value < bx || tx.Value >= bx + bw || ty.Value < by || ty.Value >= by + bh)
+                    {
+                        Console.Error.WriteLine("scope_denied: outside allowed_bounds");
+                        return 5;
+                    }
+                }
+            }
+            if (checkWindow && !string.IsNullOrEmpty(blockedCsv))
+            {
+                string title = "";
+                try { title = Ipc("wininfo").ToLowerInvariant(); } catch { }
+                foreach (var pat in blockedCsv.Split(','))
+                {
+                    string pt = pat.Trim().ToLowerInvariant();
+                    if (!string.IsNullOrEmpty(pt) && title.Contains(pt))
+                    {
+                        Console.Error.WriteLine("scope_denied: blocked window '" + title + "'");
+                        return 5;
+                    }
+                }
+            }
+            return 0;
+        }
+
+        private static int EnforceGuardrails(bool checkRate = true)
+        {
+            if (File.Exists(LockFile))
+            {
+                Console.Error.WriteLine("blocked: locked");
+                return 3;
+            }
+            double rem = GetOverrideRemaining();
+            if (rem > 0.0)
+            {
+                Console.Error.WriteLine("override_active: " + rem.ToString("0.1", System.Globalization.CultureInfo.InvariantCulture) + "s remaining");
+                return 2;
+            }
+            if (checkRate)
+            {
+                Directory.CreateDirectory(ConfigDir);
+                long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                var kept = new List<string>();
+                if (File.Exists(RateFile))
+                {
+                    foreach (var l in File.ReadAllLines(RateFile))
+                    {
+                        long ts;
+                        if (long.TryParse(l.Trim(), out ts) && nowMs - ts < 1000) kept.Add(l.Trim());
+                    }
+                }
+                if (kept.Count >= 20)
+                {
+                    Console.Error.WriteLine("guardrail_blocked: rate_limit");
+                    return 4;
+                }
+                kept.Add(nowMs.ToString());
+                File.WriteAllLines(RateFile, kept);
+            }
+            return 0;
+        }
+
+        private static int HumanMove(int tx, int ty, double? durationOpt = null)
         {
             var cur = GetMusePos();
+            var sys0 = GetSysPos();
             int sx = cur.Item1, sy = cur.Item2;
             double dx = tx - sx, dy = ty - sy;
             double dist = Math.Sqrt(dx * dx + dy * dy);
-            if (dist < 2) { Ipc("move " + tx + " " + ty); return; }
+            if (dist < 2) { Ipc("move " + tx + " " + ty); return 0; }
 
             var rng = new Random();
             double duration = durationOpt ?? Math.Max(0.10, Math.Min(0.65, (0.10 + 0.00032 * dist) * (0.9 + rng.NextDouble() * 0.2)));
@@ -267,6 +428,13 @@ namespace PonteiroMuse
 
             for (int i = 1; i < steps; i++)
             {
+                var sysNow = GetSysPos();
+                if (Math.Sqrt(Math.Pow(sysNow.Item1 - sys0.Item1, 2) + Math.Pow(sysNow.Item2 - sys0.Item2, 2)) > 8.0)
+                {
+                    SetOverrideCooldown(10);
+                    Console.Error.WriteLine("override_active: human mouse movement detected");
+                    return 2;
+                }
                 double t = (double)i / steps;
                 double u = 10 * Math.Pow(t, 3) - 15 * Math.Pow(t, 4) + 6 * Math.Pow(t, 5);
                 double omt = 1.0 - u;
@@ -277,6 +445,7 @@ namespace PonteiroMuse
                 Thread.Sleep(dtMs);
             }
             Ipc("move " + tx + " " + ty);
+            return 0;
         }
 
         private static void WithCursorPreserved(Action fn)
@@ -344,13 +513,23 @@ namespace PonteiroMuse
         public static int Main(string[] args)
         {
             SetProcessDPIAware();
+            bool readonlyFlag = Array.Exists(args, a => a == "--readonly");
+            args = Array.FindAll(args, a => a != "--readonly");
             if (args.Length == 0)
             {
-                Console.WriteLine("Usage: ponteiro <start|stop|status|config|style|color|pos|move|click|double-click|right-click|scroll|drag|type|key|shot|update>");
+                Console.WriteLine("Usage: ponteiro <start|stop|status|config|style|color|pos|move|click|double-click|right-click|scroll|drag|type|key|lock|unlock|logs|shot|update>");
                 return 1;
             }
 
             string cmd = args[0].ToLowerInvariant();
+            var sw = Stopwatch.StartNew();
+            int rc = RunCommand(cmd, args, readonlyFlag);
+            LogAction(cmd, args, rc, rc == 0 ? "" : "exit_" + rc, sw.ElapsedMilliseconds);
+            return rc;
+        }
+
+        private static int RunCommand(string cmd, string[] args, bool readonlyFlag)
+        {
             try
             {
                 if (cmd == "config")
@@ -380,7 +559,7 @@ namespace PonteiroMuse
                 else if (cmd == "status")
                 {
                     bool run = IsRunning();
-                    POINT sys; GetCursorPos(out sys);
+                    var sys = GetSysPos();
                     string col = "#3B82F6", st = "codex-black";
                     if (File.Exists(ConfigFile))
                         foreach (var l in File.ReadAllLines(ConfigFile))
@@ -389,19 +568,34 @@ namespace PonteiroMuse
                             else if (l.StartsWith("style=")) st = l.Substring(6).Trim();
                         }
                     var mp = run ? GetMusePos() : null;
+                    bool locked = File.Exists(LockFile);
+                    double ovRem = GetOverrideRemaining();
                     if (Array.Exists(args, a => a == "--json"))
                     {
                         string mpJson = mp != null ? string.Format("{{\"x\":{0},\"y\":{1}}}", mp.Item1, mp.Item2) : "null";
-                        Console.WriteLine(string.Format("{{\"running\":{0},\"style\":\"{1}\",\"color\":\"{2}\",\"muse_position\":{3},\"system_cursor\":{{\"x\":{4},\"y\":{5}}}}}",
-                            run ? "true" : "false", st, col, mpJson, sys.X, sys.Y));
+                        Console.WriteLine(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                            "{{\"running\":{0},\"style\":\"{1}\",\"color\":\"{2}\",\"locked\":{3},\"override_remaining\":{4:0.##},\"muse_position\":{5},\"system_cursor\":{{\"x\":{6},\"y\":{7}}}}}",
+                            run ? "true" : "false", st, col, locked ? "true" : "false", ovRem, mpJson, sys.Item1, sys.Item2));
                     }
                     else
                     {
                         Console.WriteLine("Overlay: " + (run ? "running" : "stopped"));
-                        Console.WriteLine("Style:   " + st + "  Color: " + col);
+                        Console.WriteLine("Style:   " + st + "  Color: " + col + "  Locked: " + locked);
                         if (mp != null) Console.WriteLine("Muse:    (" + mp.Item1 + ", " + mp.Item2 + ")");
-                        Console.WriteLine("System:  (" + sys.X + ", " + sys.Y + ")");
+                        Console.WriteLine("System:  (" + sys.Item1 + ", " + sys.Item2 + ")");
                     }
+                }
+                else if (cmd == "lock")
+                {
+                    Directory.CreateDirectory(ConfigDir);
+                    File.WriteAllText(LockFile, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString());
+                    Console.WriteLine("Locked (kill-switch active).");
+                }
+                else if (cmd == "unlock")
+                {
+                    if (File.Exists(LockFile)) File.Delete(LockFile);
+                    if (File.Exists(OverrideFile)) File.Delete(OverrideFile);
+                    Console.WriteLine("Unlocked.");
                 }
                 else if (cmd == "color" && args.Length >= 2)
                 {
@@ -417,16 +611,27 @@ namespace PonteiroMuse
                 }
                 else if (cmd == "move" && args.Length >= 3)
                 {
+                    int g = EnforceGuardrails(); if (g != 0) return g;
                     int x = int.Parse(args[1]), y = int.Parse(args[2]);
+                    int sc = EnforceScope(x, y, false, readonlyFlag); if (sc != 0) return sc;
                     double? dur = null;
                     int di = Array.IndexOf(args, "--duration");
                     if (di >= 0 && di + 1 < args.Length) dur = double.Parse(args[di + 1], System.Globalization.CultureInfo.InvariantCulture);
-                    HumanMove(x, y, dur);
+                    int mv = HumanMove(x, y, dur); if (mv != 0) return mv;
                 }
                 else if (cmd == "click" || cmd == "double-click" || cmd == "dblclick" || cmd == "right-click" || cmd == "rclick")
                 {
+                    int g = EnforceGuardrails(); if (g != 0) return g;
                     int ai = Array.IndexOf(args, "--at");
-                    if (ai >= 0 && ai + 2 < args.Length) { HumanMove(int.Parse(args[ai + 1]), int.Parse(args[ai + 2])); Thread.Sleep(40); }
+                    if (ai >= 0 && ai + 2 < args.Length)
+                    {
+                        int ax = int.Parse(args[ai + 1]), ay = int.Parse(args[ai + 2]);
+                        int sc0 = EnforceScope(ax, ay, false, readonlyFlag); if (sc0 != 0) return sc0;
+                        int mv = HumanMove(ax, ay); if (mv != 0) return mv;
+                        Thread.Sleep(40);
+                    }
+                    var curPos = GetMusePos();
+                    int sc1 = EnforceScope(curPos.Item1, curPos.Item2, true, readonlyFlag); if (sc1 != 0) return sc1;
                     if (cmd == "double-click" || cmd == "dblclick")
                     {
                         try { Ipc("click double"); } catch { }
@@ -438,16 +643,21 @@ namespace PonteiroMuse
                 }
                 else if (cmd == "scroll" && args.Length >= 2)
                 {
+                    int g = EnforceGuardrails(); if (g != 0) return g;
                     string dir = args[1].ToLowerInvariant();
                     int amt = args.Length >= 3 ? int.Parse(args[2]) : 3;
                     var pos = GetMusePos();
+                    int sc = EnforceScope(pos.Item1, pos.Item2, true, readonlyFlag); if (sc != 0) return sc;
                     try { Ipc("scroll " + dir); } catch { }
                     Ipc(string.Format("doscroll {0} {1} {2} {3}", dir, amt, pos.Item1, pos.Item2));
                 }
                 else if (cmd == "drag" && args.Length >= 5)
                 {
+                    int g = EnforceGuardrails(); if (g != 0) return g;
                     int x1 = int.Parse(args[1]), y1 = int.Parse(args[2]), x2 = int.Parse(args[3]), y2 = int.Parse(args[4]);
-                    HumanMove(x1, y1);
+                    int sc1 = EnforceScope(x1, y1, true, readonlyFlag); if (sc1 != 0) return sc1;
+                    int sc2 = EnforceScope(x2, y2, false, readonlyFlag); if (sc2 != 0) return sc2;
+                    int mv1 = HumanMove(x1, y1); if (mv1 != 0) return mv1;
                     WithCursorPreserved(() =>
                     {
                         SetCursorPos(x1, y1); Thread.Sleep(25);
@@ -458,8 +668,19 @@ namespace PonteiroMuse
                         mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
                     });
                 }
-                else if (cmd == "type" && args.Length >= 2) { SendKeys.SendWait(args[1]); }
-                else if (cmd == "key" && args.Length >= 2) { SendKeys.SendWait(args[1]); }
+                else if (cmd == "type" && args.Length >= 2) { int g = EnforceGuardrails(); if (g != 0) return g; int sc = EnforceScope(null, null, true, readonlyFlag); if (sc != 0) return sc; SendKeys.SendWait(args[1]); }
+                else if (cmd == "key" && args.Length >= 2)
+                {
+                    int g = EnforceGuardrails(); if (g != 0) return g;
+                    int sc = EnforceScope(null, null, true, readonlyFlag); if (sc != 0) return sc;
+                    bool confirmed = Array.Exists(args, a => a == "--confirm");
+                    if (SensitiveKeys.Contains(args[1].Trim()) && !confirmed)
+                    {
+                        Console.Error.WriteLine("guardrail_blocked: sensitive key '" + args[1] + "' requires --confirm");
+                        return 4;
+                    }
+                    SendKeys.SendWait(args[1]);
+                }
                 else if (cmd == "shot" || cmd == "see" || cmd == "capture" || cmd == "screenshot")
                 {
                     string outPath = Path.Combine(Path.GetTempPath(), "muse-screen.png");
@@ -507,6 +728,16 @@ namespace PonteiroMuse
                         if (wasRunning) Process.Start(new ProcessStartInfo("schtasks", "/Run /TN \"PonteiroMuse\"") { CreateNoWindow = true, UseShellExecute = false });
                         if (!silent) Console.WriteLine("Updated " + localVer + " -> " + remoteVer + ".");
                     }
+                }
+                else if (cmd == "logs")
+                {
+                    int tail = 20;
+                    int ti = Array.IndexOf(args, "--tail");
+                    if (ti >= 0 && ti + 1 < args.Length) int.TryParse(args[ti + 1], out tail);
+                    if (!File.Exists(LogFile)) { Console.WriteLine(Array.Exists(args, a => a == "--json") ? "[]" : "No logs yet."); return 0; }
+                    var all = File.ReadAllLines(LogFile);
+                    int start = Math.Max(0, all.Length - tail);
+                    for (int i = start; i < all.Length; i++) Console.WriteLine(all[i]);
                 }
                 else { Console.Error.WriteLine("Invalid arguments for command: " + cmd); return 1; }
                 return 0;
