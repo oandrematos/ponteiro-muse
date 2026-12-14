@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-Pluggable 60fps Character Pack Engine for Ponteiro (Muse).
-Combines multi-frame anime/game keyframe strips (fly_0..3, walk_0..3, touch, punch, stand)
-with 60fps sub-frame physics: squash & stretch, speed afterimages, wind streaks, and Zzz.
+Pluggable 60fps Character Pack Engine for Ponteiro (Muse) — v1.5.1
+- Zero blue aura glow on characters (clean anime/game cel-shaded art).
+- Smooth pose cross-fade blending (no abrupt cuts between states).
+- Continuous 60fps breathing, hover, tilt, stride bounce, and squash & stretch.
 """
 
 import json
@@ -40,6 +41,13 @@ class CharacterPack:
         self.surfaces: dict[str, cairo.ImageSurface] = {}
         self.animations: dict[str, tuple[list[cairo.ImageSurface], float]] = {}
 
+        # Smooth cross-fade state between poses
+        self._last_pose = "idle"
+        self._prev_surf = None
+        self._prev_key = "fly"
+        self._blend_start = 0.0
+        self._blend_dur = 0.14
+
         for pose_key in ("fly", "touch", "punch", "stand"):
             p = self.folder / f"{pose_key}.png"
             if p.is_file():
@@ -65,7 +73,7 @@ class CharacterPack:
             return frames[idx], "walk"
         elif pose in ("fly", "idle", "jump", "flip", "climb", "hang") and "fly" in self.animations:
             frames, fps = self.animations["fly"]
-            speed = fps * (1.25 if pose in ("fly", "jump") else 0.72)
+            speed = fps * (1.25 if pose in ("fly", "jump") else 0.78)
             idx = int(t_now * speed) % len(frames)
             return frames[idx], "fly"
         elif pose in ("walk", "sit", "sleep", "wave"):
@@ -75,6 +83,34 @@ class CharacterPack:
 
         surf = self.surfaces.get(key) or self.surfaces.get("fly") or next(iter(self.surfaces.values()))
         return surf, key
+
+    def _paint_sprite(
+        self,
+        cr: cairo.Context,
+        surf: cairo.ImageSurface,
+        key: str,
+        size: float,
+        ox: float,
+        oy: float,
+        rot: float,
+        scale_x: float,
+        scale_y: float,
+        alpha: float,
+    ):
+        sw, sh = surf.get_width(), surf.get_height()
+        ref_dim = max(sw * 0.85, sh) if key == "fly" else sh
+        sc = size / float(max(1.0, ref_dim))
+        hx_n, hy_n = self.hotspots.get(key, [0.5, 0.5])
+        hx, hy = sw * float(hx_n), sh * float(hy_n)
+
+        cr.save()
+        cr.translate(ox, oy)
+        cr.rotate(rot)
+        cr.scale(scale_x * sc, scale_y * sc)
+        cr.set_source_surface(surf, -hx, -hy)
+        cr.get_source().set_filter(cairo.FILTER_BEST)
+        cr.paint_with_alpha(alpha)
+        cr.restore()
 
     def draw(
         self,
@@ -92,24 +128,23 @@ class CharacterPack:
         side_offset: float = 0.0,
     ):
         surf, key = self._pick_surface(pose, t_now)
-        sw, sh = surf.get_width(), surf.get_height()
-        # Normalize scale by max(sw, sh) for consistent body size across wide/tall frames
-        ref_dim = max(sw * 0.85, sh) if key == "fly" else sh
-        sc = size / float(max(1.0, ref_dim))
+        if pose != self._last_pose:
+            self._prev_surf, self._prev_key = self._pick_surface(self._last_pose, t_now)
+            self._blend_start = t_now
+            self._last_pose = pose
 
-        hx_n, hy_n = self.hotspots.get(key, [0.5, 0.5])
-        hx = sw * float(hx_n)
-        hy = sh * float(hy_n)
-
-        # 60fps continuous sub-frame motion
-        bob = math.sin(t_now * 3.6) * 4.0 if pose in ("idle", "fly", "wave", "sleep") else 0.0
-        walk_bob = abs(math.sin(t_now * 11.0)) * -4.0 if pose == "walk" else 0.0
-        walk_tilt = math.sin(t_now * 11.0) * 0.05 if pose == "walk" else 0.0
+        # Continuous 60fps breathing, hover, stride & sway (never static)
+        breath = math.sin(t_now * 4.2) * 0.025
+        bob = math.sin(t_now * 3.6) * 4.5 if pose in ("idle", "fly", "wave", "sleep") else 0.0
+        sway_rot = math.sin(t_now * 2.8) * 0.045 if pose in ("idle", "hang", "wave") else 0.0
+        walk_bob = abs(math.sin(t_now * 11.0)) * -5.0 if pose == "walk" else 0.0
+        walk_tilt = math.sin(t_now * 11.0) * 0.06 if pose == "walk" else 0.0
+        climb_bob = math.sin(t_now * 9.0) * 4.0 if pose == "climb" else 0.0
         extra_rot = (pose_p * 2.0 * math.pi) if pose == "flip" else 0.0
-        scale_x = float(facing)
-        scale_y = 1.0
 
-        # Smooth 60fps squash & stretch
+        scale_x = float(facing) * (1.0 - breath * 0.5)
+        scale_y = 1.0 + breath
+
         if pose == "touch":
             lung = math.sin(min(1.0, pose_p) * math.pi)
             scale_x *= 1.0 + 0.08 * lung
@@ -124,63 +159,37 @@ class CharacterPack:
             scale_y *= 1.0 + 0.08 * stretch
 
         ox = side_offset if pose in ("idle", "fly") else 0.0
-        oy = bob + walk_bob + (scroll_dir * 7.0 * math.sin(pose_p * math.pi) if pose == "scroll" else 0.0)
+        oy = bob + walk_bob + climb_bob + (scroll_dir * 7.0 * math.sin(pose_p * math.pi) if pose == "scroll" else 0.0)
         if pose == "hang":
-            oy += size * 0.60
+            oy += size * 0.55
 
-        r, g, b = glow_rgb
-        gs = max(0.0, min(1.0, glow_strength)) * op
+        rot = tilt_rad + walk_tilt + sway_rot + extra_rot
 
-        # 60fps Anime Wind Streaks during fast flight/jump
+        # Subtle neutral white wind streaks during fast flight/jump (no blue glow)
         if pose in ("fly", "jump") and op > 0.2:
             cr.save()
-            for i in range(4):
-                wp = (t_now * 3.8 + i * 0.27) % 1.0
-                wx = (-facing) * (18.0 + wp * 68.0)
-                wy = -size * 0.35 + (i - 1.5) * 16.0
-                wa = math.sin(wp * math.pi) * 0.45 * op
+            for i in range(3):
+                wp = (t_now * 3.8 + i * 0.33) % 1.0
+                wx = (-facing) * (20.0 + wp * 64.0)
+                wy = -size * 0.35 + (i - 1.0) * 16.0
+                wa = math.sin(wp * math.pi) * 0.35 * op
                 cr.new_path()
                 cr.move_to(wx, wy)
-                cr.line_to(wx - facing * 22.0, wy + 4.0)
-                cr.set_source_rgba(0.75, 0.90, 1.0, wa)
-                cr.set_line_width(1.8)
+                cr.line_to(wx - facing * 20.0, wy + 3.0)
+                cr.set_source_rgba(0.95, 0.96, 0.98, wa)
+                cr.set_line_width(1.6)
                 cr.set_line_cap(cairo.LINE_CAP_ROUND)
                 cr.stroke()
             cr.restore()
 
-        # 60fps Speed Afterimages (2 translucent anime echoes behind him during flight/jump/punch)
-        if pose in ("fly", "jump", "punch") and op > 0.25:
-            for ghost_i, (gx_off, ga) in enumerate([(-16.0 * facing, 0.18), (-8.0 * facing, 0.30)]):
-                cr.save()
-                cr.translate(ox + gx_off, oy + ghost_i * 2.0)
-                cr.rotate(tilt_rad + extra_rot)
-                cr.scale(scale_x * sc, scale_y * sc)
-                cr.set_source_rgba(r, g, b, ga * op)
-                cr.mask_surface(surf, -hx, -hy)
-                cr.restore()
-
-        cr.save()
-        cr.translate(ox, oy)
-        cr.rotate(tilt_rad + walk_tilt + extra_rot)
-        cr.scale(scale_x, scale_y)
-
-        # Subtle aura glow behind character
-        if gs > 0.01:
-            gcx = (sw * 0.5 - hx) * sc
-            gcy = (sh * 0.5 - hy) * sc
-            grad = cairo.RadialGradient(gcx, gcy, 6.0, gcx, gcy, size * 0.62)
-            grad.add_color_stop_rgba(0.0, r, g, b, 0.28 * gs)
-            grad.add_color_stop_rgba(0.55, r, g, b, 0.10 * gs)
-            grad.add_color_stop_rgba(1.0, r, g, b, 0.0)
-            cr.set_source(grad)
-            cr.arc(gcx, gcy, size * 0.62, 0, 2 * math.pi)
-            cr.fill()
-
-        cr.scale(sc, sc)
-        cr.set_source_surface(surf, -hx, -hy)
-        cr.get_source().set_filter(cairo.FILTER_BEST)
-        cr.paint_with_alpha(op)
-        cr.restore()
+        # Smooth cross-fade transition between previous pose and current pose (140ms)
+        blend_p = min(1.0, (t_now - self._blend_start) / self._blend_dur) if self._prev_surf is not None else 1.0
+        if blend_p < 1.0 and self._prev_surf is not None:
+            self._paint_sprite(cr, self._prev_surf, self._prev_key, size, ox, oy, rot, scale_x, scale_y, op * (1.0 - blend_p))
+            self._paint_sprite(cr, surf, key, size, ox, oy, rot, scale_x, scale_y, op * blend_p)
+        else:
+            self._prev_surf = None
+            self._paint_sprite(cr, surf, key, size, ox, oy, rot, scale_x, scale_y, op)
 
         # Animated Zzz bubbles when sleeping
         if pose == "sleep":

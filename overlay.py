@@ -122,6 +122,8 @@ class MusePointerOverlay(Gtk.Window):
 
         self.auto_active = False
         self.auto_pose = None
+        self.auto_next_pose = None
+        self.auto_next_plat = None
         self.auto_last_kind = ""
         self.auto_start = 0.0
         self.auto_dur = 1.0
@@ -280,12 +282,21 @@ class MusePointerOverlay(Gtk.Window):
         self.ensure_anim_loop()
         return False
 
+    def clamp_to_screen(self, x: int, y: int) -> tuple[int, int]:
+        scr = self.get_screen()
+        sw, sh = scr.get_width(), scr.get_height()
+        m = int(self.effective_size() * 0.85) if self.is_character_style() else 16
+        cx = max(m, min(sw - m, int(x)))
+        cy = max(m, min(sh - m, int(y)))
+        return cx, cy
+
     def detect_platforms(self) -> list[dict]:
-        """Return visible X11 window rects & taskbar edge for platform physics (Fidget/Shimeji/Gnomelets style)."""
+        """Return visible X11 window rects & taskbar edge strictly inside screen margins."""
         platforms = []
         scr = self.get_screen()
         sw, sh = scr.get_width(), scr.get_height()
-        platforms.append({"id": "dock", "x1": 80, "y": sh - 48, "x2": sw - 80, "h": 48})
+        m = int(self.effective_size() * 0.85) if self.is_character_style() else 60
+        platforms.append({"id": "dock", "x1": m, "y": sh - m, "x2": sw - m, "h": 48})
         try:
             out = subprocess.check_output(["wmctrl", "-lG"], stderr=subprocess.DEVNULL, text=True, timeout=0.4)
             sf = self.get_scale_factor() or 1
@@ -295,14 +306,11 @@ class MusePointerOverlay(Gtk.Window):
                     continue
                 wid = parts[0]
                 x, y, w, h = int(parts[2]) // sf, int(parts[3]) // sf, int(parts[4]) // sf, int(parts[5]) // sf
-                if w > 120 and h > 100 and 40 < y < sh - 80:
-                    platforms.append({
-                        "id": wid,
-                        "x1": max(60, x + 24),
-                        "y": y,
-                        "x2": min(sw - 60, x + w - 24),
-                        "h": min(h, sh - y - 40),
-                    })
+                if w > 180 and h > 120 and m < y < sh - m:
+                    x1 = max(m, x + 32)
+                    x2 = min(sw - m, x + w - 32)
+                    if x2 > x1 + 40:
+                        platforms.append({"id": wid, "x1": x1, "y": y, "x2": x2, "h": min(h, sh - y - m)})
         except Exception:
             pass
         return platforms
@@ -311,48 +319,74 @@ class MusePointerOverlay(Gtk.Window):
         now = time.time()
         scr = self.get_screen()
         sw, sh = scr.get_width(), scr.get_height()
+        m = int(self.effective_size() * 0.85) if self.is_character_style() else 60
+        self.auto_sx, self.auto_sy = self.clamp_to_screen(self.mx, self.my)
+
+        # If we just finished flying to a platform, now perform the queued action there (zero teleport!)
+        if self.auto_next_pose is not None:
+            kind = self.auto_next_pose
+            plat = self.auto_next_plat
+            self.auto_next_pose = None
+            self.auto_next_plat = None
+            self.auto_pose = kind
+            self.auto_start = now
+            if kind == "walk" and plat:
+                self.auto_tx = random.randint(plat["x1"], max(plat["x1"] + 20, plat["x2"]))
+                self.auto_ty = plat["y"]
+                self.auto_dur = max(0.8, min(2.4, abs(self.auto_tx - self.auto_sx) / 140.0))
+            elif kind == "climb" and plat:
+                self.auto_tx = self.auto_sx
+                self.auto_ty = max(m, plat["y"])
+                self.auto_dur = max(0.9, min(2.2, abs(self.auto_ty - self.auto_sy) / 90.0))
+            elif kind in ("sit", "hang", "sleep"):
+                self.auto_tx, self.auto_ty = self.auto_sx, self.auto_sy
+                self.auto_dur = random.uniform(2.2, 4.0)
+            else:
+                self.auto_tx, self.auto_ty = self.auto_sx, self.auto_sy
+                self.auto_dur = 1.2
+            return
+
         choices = [k for k in ("fly", "walk", "sit", "hang", "climb", "jump", "flip", "wave", "sleep") if k != self.auto_last_kind]
         kind = random.choice(choices)
         self.auto_last_kind = kind
-        self.auto_pose = kind
         self.auto_start = now
-        self.auto_sx, self.auto_sy = self.mx, self.my
         plats = self.detect_platforms()
         plat = random.choice(plats)
 
         if kind == "fly":
-            self.auto_tx = random.randint(120, max(160, sw - 120))
-            self.auto_ty = random.randint(100, max(140, sh - 120))
-            self.auto_dur = random.uniform(0.9, 1.7)
-        elif kind == "walk":
-            self.auto_tx = random.randint(plat["x1"], max(plat["x1"] + 20, plat["x2"]))
-            self.auto_ty = plat["y"]
-            self.auto_dur = random.uniform(1.2, 2.2)
+            self.auto_pose = "fly"
+            self.auto_tx = random.randint(m, max(m + 20, sw - m))
+            self.auto_ty = random.randint(m, max(m + 20, sh - m))
+            dist = math.hypot(self.auto_tx - self.auto_sx, self.auto_ty - self.auto_sy)
+            self.auto_dur = max(0.8, min(2.2, dist / 260.0))
         elif kind == "jump":
+            self.auto_pose = "jump"
             self.auto_tx = random.randint(plat["x1"], max(plat["x1"] + 20, plat["x2"]))
             self.auto_ty = plat["y"]
-            self.auto_dur = random.uniform(0.65, 1.05)
-        elif kind == "climb":
-            edge_x = plat["x1"] if random.random() < 0.5 else plat["x2"]
-            self.auto_sx = edge_x
-            self.auto_tx = edge_x
-            self.auto_sy = plat["y"] + min(180, plat["h"])
-            self.auto_ty = plat["y"]
-            self.auto_dur = random.uniform(1.4, 2.4)
-        elif kind in ("sit", "hang"):
-            self.auto_tx = random.randint(plat["x1"], max(plat["x1"] + 20, plat["x2"]))
-            self.auto_ty = plat["y"]
-            self.auto_dur = random.uniform(2.0, 3.6)
+            dist = math.hypot(self.auto_tx - self.auto_sx, self.auto_ty - self.auto_sy)
+            self.auto_dur = max(0.65, min(1.3, dist / 300.0))
         elif kind == "flip":
-            self.auto_tx, self.auto_ty = self.mx, self.my
+            self.auto_pose = "flip"
+            self.auto_tx, self.auto_ty = self.auto_sx, self.auto_sy
             self.auto_dur = 0.72
-        elif kind == "sleep":
-            self.auto_tx = random.randint(plat["x1"], max(plat["x1"] + 20, plat["x2"]))
-            self.auto_ty = plat["y"]
-            self.auto_dur = random.uniform(3.0, 4.5)
-        else:
-            self.auto_tx, self.auto_ty = self.mx, self.my
+        elif kind == "wave":
+            self.auto_pose = "wave"
+            self.auto_tx, self.auto_ty = self.auto_sx, self.auto_sy
             self.auto_dur = random.uniform(1.4, 2.0)
+        else:
+            # Smoothly FLY to the platform first, then execute walk/sit/hang/climb/sleep (NEVER teleport!)
+            if kind == "climb":
+                tx = plat["x1"] if random.random() < 0.5 else plat["x2"]
+                ty = min(sh - m, plat["y"] + min(150, plat["h"]))
+            else:
+                tx = random.randint(plat["x1"], max(plat["x1"] + 20, plat["x2"]))
+                ty = plat["y"]
+            self.auto_pose = "fly"
+            self.auto_tx, self.auto_ty = self.clamp_to_screen(tx, ty)
+            dist = math.hypot(self.auto_tx - self.auto_sx, self.auto_ty - self.auto_sy)
+            self.auto_dur = max(0.6, min(2.0, dist / 280.0))
+            self.auto_next_pose = kind
+            self.auto_next_plat = plat
 
     def check_idle(self):
         idle_sec = time.time() - self.last_activity
@@ -425,8 +459,9 @@ class MusePointerOverlay(Gtk.Window):
                     p = min(1.0, (now - self.auto_start) / max(0.1, self.auto_dur))
                     ease = p * p * (3.0 - 2.0 * p)
                     nx = int(round(self.auto_sx + (self.auto_tx - self.auto_sx) * ease))
-                    arc_y = -math.sin(p * math.pi) * 90.0 if self.auto_pose == "jump" else 0.0
+                    arc_y = -math.sin(p * math.pi) * 80.0 if self.auto_pose == "jump" else 0.0
                     ny = int(round(self.auto_sy + (self.auto_ty - self.auto_sy) * ease + arc_y))
+                    nx, ny = self.clamp_to_screen(nx, ny)
                     if nx != self.mx or ny != self.my:
                         dx = nx - self.mx
                         if dx < -1:
