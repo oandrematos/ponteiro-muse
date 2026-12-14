@@ -20,6 +20,7 @@ import overlay  # noqa: E402
 import xcursor  # noqa: E402
 import invincible  # noqa: E402
 import characters  # noqa: E402
+import skeleton_rig  # noqa: E402
 
 CONFIG_FILE = overlay.CONFIG_FILE
 SOCK_FILE = overlay.SOCK_FILE
@@ -167,6 +168,15 @@ class ConfigWindow(Gtk.Window):
             pk = characters.CharacterPack(style)
             ch_sz = max(72.0, min(110.0, size if size >= 55 else 96.0))
             pk.draw(cr, ch_sz, 0.0, 1.0, (r, g, b), gs, pose="stand")
+            cr.restore()
+            return False
+
+        if style == "invincible-rig":
+            cr.save()
+            cr.translate(alloc.width / 2.0 + 18.0, alloc.height / 2.0 + 36.0)
+            rig = skeleton_rig.InvincibleRig()
+            ch_sz = max(72.0, min(110.0, size if size >= 55 else 96.0))
+            rig.draw(cr, ch_sz, 0.0, 1.0, pose="idle")
             cr.restore()
             return False
 

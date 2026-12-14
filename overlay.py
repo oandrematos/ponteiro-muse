@@ -131,6 +131,11 @@ class MusePointerOverlay(Gtk.Window):
         self.auto_win_rect = None
         self.auto_last_win_poll = 0.0
         self.auto_last_kind = ""
+        self._wmctrl_lock = threading.Lock()
+        self._wmctrl_rects: dict[str, tuple[int, int, int, int]] = {}
+        self._wmctrl_inflight = False
+        self._frame_counter = 0
+        self._mouse_near = False
         self.auto_start = 0.0
         self.auto_dur = 1.0
         self.auto_sx = init_x
@@ -204,6 +209,7 @@ class MusePointerOverlay(Gtk.Window):
         self.move(self.mx - pad, self.my - pad)
 
         # Idle auto-hide check every 1s (0% CPU overhead)
+        self._refresh_wmctrl_async()
         GLib.timeout_add(1000, self.check_idle)
 
     def is_character_style(self) -> bool:
@@ -211,7 +217,8 @@ class MusePointerOverlay(Gtk.Window):
 
     def win_metrics(self) -> tuple[int, int, int]:
         if self.is_character_style():
-            return 170, 340, 340
+            pad = max(130, int(self.effective_size() * 1.25))
+            return pad, pad * 2, pad * 2
         return PAD, WIN_W, WIN_H
 
     def effective_size(self) -> float:
@@ -249,7 +256,7 @@ class MusePointerOverlay(Gtk.Window):
             self.resize(ww, wh)
             self.show_all()
             self.move(self.mx - pad, self.my - pad)
-            if self.animations or self.style == "invincible":
+            if self.animations or self.is_character_style():
                 self.fade_mode = "in"
                 self.fade_start = time.time()
                 self.ensure_anim_loop()
@@ -316,45 +323,60 @@ class MusePointerOverlay(Gtk.Window):
         cy = max(m, min(sh - m, int(y)))
         return cx, cy
 
+    def _refresh_wmctrl_async(self):
+        """Poll wmctrl -lG in a daemon thread so the 60fps GTK FrameClock NEVER blocks."""
+        with self._wmctrl_lock:
+            if self._wmctrl_inflight:
+                return
+            self._wmctrl_inflight = True
+        sf = self.get_scale_factor() or 1
+
+        def _worker():
+            rects: dict[str, tuple[int, int, int, int]] = {}
+            try:
+                out = subprocess.check_output(["wmctrl", "-lG"], stderr=subprocess.DEVNULL, text=True, timeout=0.4)
+                for line in out.splitlines():
+                    parts = line.split(None, 7)
+                    if len(parts) >= 7:
+                        rects[parts[0]] = (
+                            int(parts[2]) // sf,
+                            int(parts[3]) // sf,
+                            int(parts[4]) // sf,
+                            int(parts[5]) // sf,
+                        )
+            except Exception:
+                pass
+            with self._wmctrl_lock:
+                if rects:
+                    self._wmctrl_rects = rects
+                self._wmctrl_inflight = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def detect_platforms(self) -> list[dict]:
-        """Return visible X11 window rects & taskbar edge strictly inside screen margins."""
+        """Return visible X11 window rects & taskbar edge strictly inside screen margins (non-blocking)."""
         platforms = []
         scr = self.get_screen()
         sw, sh = scr.get_width(), scr.get_height()
         m = int(self.effective_size() * 0.85) if self.is_character_style() else 60
         platforms.append({"id": "dock", "x1": m, "y": sh - m, "x2": sw - m, "h": 48})
-        try:
-            out = subprocess.check_output(["wmctrl", "-lG"], stderr=subprocess.DEVNULL, text=True, timeout=0.4)
-            sf = self.get_scale_factor() or 1
-            for line in out.splitlines():
-                parts = line.split(None, 7)
-                if len(parts) < 7:
-                    continue
-                wid = parts[0]
-                x, y, w, h = int(parts[2]) // sf, int(parts[3]) // sf, int(parts[4]) // sf, int(parts[5]) // sf
-                if w > 180 and h > 120 and y < sh - m:
-                    x1 = max(m, x + 32)
-                    x2 = min(sw - m, x + w - 32)
-                    py = max(m, y)
-                    if x2 > x1 + 40:
-                        platforms.append({"id": wid, "x1": x1, "y": py, "x2": x2, "h": min(h, sh - py - m)})
-        except Exception:
-            pass
+        self._refresh_wmctrl_async()
+        with self._wmctrl_lock:
+            rects = dict(self._wmctrl_rects)
+        for wid, (x, y, w, h) in rects.items():
+            if w > 180 and h > 120 and y < sh - m:
+                x1 = max(m, x + 32)
+                x2 = min(sw - m, x + w - 32)
+                py = max(m, y)
+                if x2 > x1 + 40:
+                    platforms.append({"id": wid, "x1": x1, "y": py, "x2": x2, "h": min(h, sh - py - m)})
         return platforms
 
     def _query_window_rect(self, win_id: str) -> tuple[int, int, int, int] | None:
         if not win_id or win_id == "dock":
             return None
-        try:
-            out = subprocess.check_output(["wmctrl", "-lG"], stderr=subprocess.DEVNULL, text=True, timeout=0.25)
-            sf = self.get_scale_factor() or 1
-            for line in out.splitlines():
-                parts = line.split(None, 7)
-                if len(parts) >= 7 and parts[0] == win_id:
-                    return int(parts[2]) // sf, int(parts[3]) // sf, int(parts[4]) // sf, int(parts[5]) // sf
-        except Exception:
-            pass
-        return None
+        with self._wmctrl_lock:
+            return self._wmctrl_rects.get(win_id)
 
     def pick_next_auto_action(self):
         now = time.time()
@@ -516,6 +538,7 @@ class MusePointerOverlay(Gtk.Window):
                         mdist = math.hypot(ux - self.fx, uy - self.fy)
                         uspd = math.hypot(ux - self.last_user_mx, uy - self.last_user_my) if self.last_user_mx >= 0 else 0.0
                         self.last_user_mx, self.last_user_my = ux, uy
+                        self._mouse_near = mdist < 340.0
                         if mdist < 320.0:
                             dx_u = (ux - self.fx) * self.facing
                             dy_u = uy - self.fy
@@ -540,8 +563,9 @@ class MusePointerOverlay(Gtk.Window):
                         pass
 
                 # 2. Window-ride tracking (hermes-chan / Shimeji): stay glued if user drags the window!
-                if self.auto_win_id and self.auto_win_id != "dock" and now - self.auto_last_win_poll > 0.25:
+                if self.auto_win_id and self.auto_win_id != "dock" and now - self.auto_last_win_poll > 0.75:
                     self.auto_last_win_poll = now
+                    self._refresh_wmctrl_async()
                     cur_r = self._query_window_rect(self.auto_win_id)
                     if cur_r is None:
                         # Window closed! Fall with gravity then catch mid-air!
@@ -627,7 +651,20 @@ class MusePointerOverlay(Gtk.Window):
                         pad, _, _ = self.win_metrics()
                         self.move(nx - pad, ny - pad)
 
-        self.queue_draw()
+        self._frame_counter += 1
+        calm_idle = (
+            self.is_character_style()
+            and self.auto_active
+            and self.auto_pose in ("sleep", "sit", "hang")
+            and abs(self.vx) < 2.0
+            and abs(self.vy) < 2.0
+            and not self.ripples
+            and self.fade_mode is None
+            and not self._mouse_near
+            and (self.press_start <= 0 or now - self.press_start >= 0.35)
+        )
+        if not calm_idle or (self._frame_counter % 2 == 0):
+            self.queue_draw()
         if not keep_running:
             self.anim_timer_id = None
             return False
@@ -684,7 +721,7 @@ class MusePointerOverlay(Gtk.Window):
         if self.get_window() is not None:
             self.get_window().resize(ww, wh)
         self.move(self.mx - pad, self.my - pad)
-        if self.style == "invincible" and self.get_visible() and self.animations:
+        if self.is_character_style() and self.get_visible() and self.animations:
             self.ensure_anim_loop()
         self.queue_draw()
         return False
@@ -729,6 +766,7 @@ class MusePointerOverlay(Gtk.Window):
                 cr.stroke()
 
         if self.is_character_style():
+            cr.set_antialias(cairo.ANTIALIAS_FAST)
             pose = "idle"
             pose_p = 0.0
             if self.press_start > 0:
