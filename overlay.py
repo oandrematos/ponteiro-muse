@@ -269,24 +269,29 @@ class MusePointerOverlay(Gtk.Window):
         self.ensure_anim_loop()
         return False
 
-    def detect_platforms(self) -> list[tuple[int, int, int]]:
-        """Return list of (x1, y, x2) horizontal platform edges from visible X11 windows & screen."""
+    def detect_platforms(self) -> list[dict]:
+        """Return visible X11 window rects & taskbar edge for platform physics (Fidget/Shimeji/Gnomelets style)."""
         platforms = []
         scr = self.get_screen()
         sw, sh = scr.get_width(), scr.get_height()
-        platforms.append((80, sh - 48, sw - 80))
+        platforms.append({"id": "dock", "x1": 80, "y": sh - 48, "x2": sw - 80, "h": 48})
         try:
             out = subprocess.check_output(["wmctrl", "-lG"], stderr=subprocess.DEVNULL, text=True, timeout=0.4)
+            sf = self.get_scale_factor() or 1
             for line in out.splitlines():
                 parts = line.split(None, 7)
                 if len(parts) < 7:
                     continue
-                x, y, w, h = int(parts[2]), int(parts[3]), int(parts[4]), int(parts[5])
-                if w > 120 and h > 80 and 40 < y < sh - 80:
-                    sf = self.get_scale_factor() or 1
-                    px, py, pw = x // sf, y // sf, w // sf
-                    if 0 <= px < sw and 40 < py < sh - 60:
-                        platforms.append((max(60, px + 24), py, min(sw - 60, px + pw - 24)))
+                wid = parts[0]
+                x, y, w, h = int(parts[2]) // sf, int(parts[3]) // sf, int(parts[4]) // sf, int(parts[5]) // sf
+                if w > 120 and h > 100 and 40 < y < sh - 80:
+                    platforms.append({
+                        "id": wid,
+                        "x1": max(60, x + 24),
+                        "y": y,
+                        "x2": min(sw - 60, x + w - 24),
+                        "h": min(h, sh - y - 40),
+                    })
         except Exception:
             pass
         return platforms
@@ -295,7 +300,7 @@ class MusePointerOverlay(Gtk.Window):
         now = time.time()
         scr = self.get_screen()
         sw, sh = scr.get_width(), scr.get_height()
-        choices = [k for k in ("fly", "walk", "sit", "hang", "flip", "wave") if k != self.auto_last_kind]
+        choices = [k for k in ("fly", "walk", "sit", "hang", "climb", "jump", "flip", "wave") if k != self.auto_last_kind]
         kind = random.choice(choices)
         self.auto_last_kind = kind
         self.auto_pose = kind
@@ -307,23 +312,32 @@ class MusePointerOverlay(Gtk.Window):
         if kind == "fly":
             self.auto_tx = random.randint(120, max(160, sw - 120))
             self.auto_ty = random.randint(100, max(140, sh - 120))
-            self.auto_dur = random.uniform(0.9, 1.8)
+            self.auto_dur = random.uniform(0.9, 1.7)
         elif kind == "walk":
-            x1, py, x2 = plat
-            self.auto_tx = random.randint(x1, max(x1 + 20, x2))
-            self.auto_ty = py
-            self.auto_dur = random.uniform(1.2, 2.4)
+            self.auto_tx = random.randint(plat["x1"], max(plat["x1"] + 20, plat["x2"]))
+            self.auto_ty = plat["y"]
+            self.auto_dur = random.uniform(1.2, 2.2)
+        elif kind == "jump":
+            self.auto_tx = random.randint(plat["x1"], max(plat["x1"] + 20, plat["x2"]))
+            self.auto_ty = plat["y"]
+            self.auto_dur = random.uniform(0.65, 1.05)
+        elif kind == "climb":
+            edge_x = plat["x1"] if random.random() < 0.5 else plat["x2"]
+            self.auto_sx = edge_x
+            self.auto_tx = edge_x
+            self.auto_sy = plat["y"] + min(180, plat["h"])
+            self.auto_ty = plat["y"]
+            self.auto_dur = random.uniform(1.4, 2.4)
         elif kind in ("sit", "hang"):
-            x1, py, x2 = plat
-            self.auto_tx = random.randint(x1, max(x1 + 20, x2))
-            self.auto_ty = py
-            self.auto_dur = random.uniform(2.0, 3.8)
+            self.auto_tx = random.randint(plat["x1"], max(plat["x1"] + 20, plat["x2"]))
+            self.auto_ty = plat["y"]
+            self.auto_dur = random.uniform(2.0, 3.6)
         elif kind == "flip":
             self.auto_tx, self.auto_ty = self.mx, self.my
-            self.auto_dur = 0.75
+            self.auto_dur = 0.72
         else:
             self.auto_tx, self.auto_ty = self.mx, self.my
-            self.auto_dur = random.uniform(1.4, 2.2)
+            self.auto_dur = random.uniform(1.4, 2.0)
 
     def check_idle(self):
         idle_sec = time.time() - self.last_activity
@@ -396,7 +410,8 @@ class MusePointerOverlay(Gtk.Window):
                     p = min(1.0, (now - self.auto_start) / max(0.1, self.auto_dur))
                     ease = p * p * (3.0 - 2.0 * p)
                     nx = int(round(self.auto_sx + (self.auto_tx - self.auto_sx) * ease))
-                    ny = int(round(self.auto_sy + (self.auto_ty - self.auto_sy) * ease))
+                    arc_y = -math.sin(p * math.pi) * 90.0 if self.auto_pose == "jump" else 0.0
+                    ny = int(round(self.auto_sy + (self.auto_ty - self.auto_sy) * ease + arc_y))
                     if nx != self.mx or ny != self.my:
                         dx = nx - self.mx
                         self.mx, self.my = nx, ny
@@ -512,7 +527,7 @@ class MusePointerOverlay(Gtk.Window):
             elif self.scroll_pulse_start > 0 and now - self.scroll_pulse_start < 0.25:
                 pose = "scroll"
                 pose_p = (now - self.scroll_pulse_start) / 0.25
-            elif self.auto_active and self.auto_pose in ("walk", "sit", "hang", "flip", "wave", "fly"):
+            elif self.auto_active and self.auto_pose in ("walk", "sit", "hang", "climb", "jump", "flip", "wave", "fly"):
                 pose = self.auto_pose
                 pose_p = min(1.0, (now - self.auto_start) / max(0.1, self.auto_dur))
             elif now - self.last_move_ts < 0.15:

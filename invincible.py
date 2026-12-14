@@ -58,6 +58,10 @@ def draw_invincible(
         cx, cy = 0.0, -48.0 * s
     elif pose == "hang":
         cx, cy = 0.0, 34.0 * s
+    elif pose == "climb":
+        cx, cy = -14.0 * s, 0.0
+    elif pose == "jump":
+        cx, cy = -16.0 * s, -36.0 * s
     else:
         cx, cy = -34.0 * s + side_offset * s, -34.0 * s + bob
 
@@ -247,6 +251,10 @@ def draw_invincible(
     elif pose == "hang":
         hand_x, hand_y = 3.0 * s, -34.0 * s
         elb_x, elb_y = 14.0 * s, -22.0 * s
+    elif pose == "climb":
+        climb_y = math.sin(t_now * 9.0) * 8.0 * s
+        hand_x, hand_y = 14.0 * s, -16.0 * s + climb_y
+        elb_x, elb_y = 11.0 * s, -8.0 * s + climb_y * 0.5
     elif pose == "wave":
         hand_x, hand_y = (22.0 + math.sin(t_now * 12.0) * 6.0) * s, (-26.0 + math.cos(t_now * 12.0) * 3.5) * s
         elb_x, elb_y = 18.0 * s, -12.0 * s
