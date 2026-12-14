@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-Ponteiro (Muse) — Independent Virtual Arrow Overlay with Soft Contour Glow
-Draws Muse's own virtual arrow pointer at (mx, my) without touching the user's cursor.
+Ponteiro (Muse) v1.0.3 — Modern Codex-style Virtual Pointer Overlay (Linux X11)
+Smooth Bezier arrow, soft blue contour glow, drop shadow, tilt/settle, click ripples, and 15s fade auto-hide.
 """
 
 import json
+import math
 import os
 import signal
 import socket
-import time
 import threading
+import time
 from pathlib import Path
 
 import cairo
@@ -26,13 +27,17 @@ SOCK_FILE = CONFIG_DIR / "ponteiro.sock"
 
 DEFAULT_CONFIG = {
     "color": "#3B82F6",
-    "alpha": 0.55,
+    "alpha": 0.85,
+    "size": 34,
+    "glow": 0.75,
+    "animations": True,
+    "trail": False,
 }
 
-# Arrow tip offset inside the transparent window
-PAD = 14
-WIN_W = 54
-WIN_H = 54
+# Generous canvas padding so glow + shadow + 26px click ripple never clip
+PAD = 38
+WIN_W = 116
+WIN_H = 116
 
 
 def hex_to_rgb(hex_color: str) -> tuple[float, float, float]:
@@ -40,7 +45,7 @@ def hex_to_rgb(hex_color: str) -> tuple[float, float, float]:
     if len(h) == 3:
         h = "".join(c * 2 for c in h)
     if len(h) != 6:
-        return (0.0, 0.9, 1.0)
+        return (0.231, 0.510, 0.965)
     try:
         return (
             int(h[0:2], 16) / 255.0,
@@ -48,7 +53,7 @@ def hex_to_rgb(hex_color: str) -> tuple[float, float, float]:
             int(h[4:6], 16) / 255.0,
         )
     except ValueError:
-        return (0.0, 0.9, 1.0)
+        return (0.231, 0.510, 0.965)
 
 
 def load_config() -> dict:
@@ -65,34 +70,65 @@ def load_config() -> dict:
         return dict(DEFAULT_CONFIG)
 
 
-def trace_arrow_path(cr: cairo.Context, ox: float, oy: float):
-    """Sleek, compact modern pointer arrow with tip at (ox, oy)."""
-    points = [
-        (0.0, 0.0),
-        (0.0, 15.2),
-        (3.8, 11.8),
-        (6.6, 17.8),
-        (8.6, 16.9),
-        (5.8, 10.9),
-        (10.8, 10.9),
-    ]
+def trace_modern_arrow(cr: cairo.Context, size: float):
+    """
+    Modern macOS/Codex Bezier arrow with hotspot at (0, 0).
+    Normalized to height=34, scaled by size/34.0.
+    """
+    s = size / 34.0
     cr.new_path()
-    cr.move_to(ox + points[0][0], oy + points[0][1])
-    for px, py in points[1:]:
-        cr.line_to(ox + px, oy + py)
+    # Rounded top-left tip starting slightly below (0, 0)
+    cr.move_to(0.0 * s, 1.8 * s)
+    cr.curve_to(0.0 * s, 0.2 * s, 0.4 * s, -0.2 * s, 1.9 * s, 0.8 * s)
+    # Right diagonal edge down to wing
+    cr.curve_to(9.5 * s, 6.2 * s, 18.0 * s, 12.6 * s, 23.2 * s, 16.8 * s)
+    # Rounded right wing tip -> inward curve to notch
+    cr.curve_to(24.8 * s, 18.1 * s, 24.3 * s, 19.6 * s, 22.1 * s, 19.8 * s)
+    cr.curve_to(18.8 * s, 20.1 * s, 15.6 * s, 20.2 * s, 13.8 * s, 20.5 * s)
+    # Tail stem right side
+    cr.curve_to(15.6 * s, 24.2 * s, 17.2 * s, 27.8 * s, 18.1 * s, 29.8 * s)
+    # Rounded tail bottom
+    cr.curve_to(18.7 * s, 31.1 * s, 18.0 * s, 32.1 * s, 16.6 * s, 32.7 * s)
+    cr.curve_to(15.2 * s, 33.3 * s, 14.1 * s, 32.9 * s, 13.4 * s, 31.5 * s)
+    # Tail stem left side back to inner notch
+    cr.curve_to(12.2 * s, 29.0 * s, 10.6 * s, 25.4 * s, 9.0 * s, 22.2 * s)
+    # Rounded inner notch -> left wing
+    cr.curve_to(7.1 * s, 23.8 * s, 4.4 * s, 26.2 * s, 2.4 * s, 27.9 * s)
+    cr.curve_to(1.0 * s, 29.0 * s, 0.0 * s, 28.4 * s, 0.0 * s, 26.6 * s)
+    # Left vertical edge back up to tip
+    cr.curve_to(0.0 * s, 19.0 * s, 0.0 * s, 9.2 * s, 0.0 * s, 1.8 * s)
     cr.close_path()
 
 
 class MusePointerOverlay(Gtk.Window):
-    def __init__(self, init_x: int = 500, init_y: int = 500):
+    def __init__(self, init_x: int = 600, init_y: int = 400):
         super().__init__(type=Gtk.WindowType.POPUP)
         self.cfg = load_config()
         self.rgb = hex_to_rgb(self.cfg["color"])
-        self.alpha = float(self.cfg.get("alpha", 0.45))
+        self.alpha = float(self.cfg.get("alpha", 0.85))
+        self.glow_strength = float(self.cfg.get("glow", 0.75))
+        self.animations = bool(self.cfg.get("animations", True))
+        self.base_size = float(self.cfg.get("size", 34))
+
         self.mx = init_x
         self.my = init_y
         self.last_activity = time.time()
-        GLib.timeout_add(1000, self.check_idle)
+        self.opacity = 1.0
+        self.fade_mode = None  # "in" | "out" | None
+        self.fade_start = 0.0
+
+        # Motion tilt & settle state
+        self.tilt_rad = 0.0
+        self.tilt_target = 0.0
+        self.last_move_ts = 0.0
+
+        # Active click ripples: list of dicts {start, duration, r0, r1, color, double_ring}
+        self.ripples = []
+        self.press_start = 0.0
+        self.scroll_pulse_start = 0.0
+        self.scroll_dir = 1
+
+        self.anim_timer_id = None
 
         self.set_app_paintable(True)
         self.set_decorated(False)
@@ -112,29 +148,151 @@ class MusePointerOverlay(Gtk.Window):
         self.connect("realize", self.on_realize)
         self.move(self.mx - PAD, self.my - PAD)
 
+        # Idle auto-hide check every 1s (0% CPU overhead)
+        GLib.timeout_add(1000, self.check_idle)
+
+    def effective_size(self) -> float:
+        scale_factor = self.get_scale_factor() or 1
+        if scale_factor >= 2:
+            return self.base_size
+        root = Gdk.get_default_root_window()
+        if root is not None:
+            rh = root.get_height()
+            if rh > 1200:
+                return self.base_size * min(1.65, max(1.0, rh / 2160.0 + 0.55))
+        return self.base_size
+
     def on_realize(self, widget):
         empty_region = cairo.Region()
         self.get_window().input_shape_combine_region(empty_region, 0, 0)
         self.get_window().set_override_redirect(True)
 
-    def set_virtual_pos(self, x: int, y: int):
-        self.mx = x
-        self.my = y
+    def ensure_anim_loop(self):
+        if self.anim_timer_id is None:
+            self.anim_timer_id = GLib.timeout_add(16, self.on_anim_tick)
+
+    def wake_up(self):
         self.last_activity = time.time()
         if not self.get_visible():
+            self.opacity = 0.0 if self.animations else 1.0
             self.show_all()
+            if self.animations:
+                self.fade_mode = "in"
+                self.fade_start = time.time()
+                self.ensure_anim_loop()
+        elif self.fade_mode == "out":
+            self.fade_mode = "in"
+            self.fade_start = time.time()
+            self.ensure_anim_loop()
+
+    def set_virtual_pos(self, x: int, y: int):
+        dx = x - self.mx
+        dy = y - self.my
+        self.mx = x
+        self.my = y
+        self.wake_up()
         self.move(x - PAD, y - PAD)
+
+        if self.animations and (abs(dx) + abs(dy) > 1):
+            # Subtle tilt in horizontal movement direction (max 8 degrees)
+            max_tilt = math.radians(8.0)
+            self.tilt_target = max(-max_tilt, min(max_tilt, dx * 0.0045))
+            self.last_move_ts = time.time()
+            self.ensure_anim_loop()
+        return False
+
+    def trigger_click(self, kind: str = "left"):
+        self.wake_up()
+        if not self.animations:
+            return False
+        now = time.time()
+        self.press_start = now
+        if kind == "double":
+            self.ripples.append({"start": now, "dur": 0.35, "r0": 6.0, "r1": 26.0, "rgb": self.rgb, "double": False})
+            self.ripples.append({"start": now + 0.11, "dur": 0.35, "r0": 6.0, "r1": 28.0, "rgb": self.rgb, "double": False})
+        elif kind == "right":
+            self.ripples.append({"start": now, "dur": 0.38, "r0": 6.0, "r1": 26.0, "rgb": (0.66, 0.33, 0.97), "double": True})
+        else:
+            self.ripples.append({"start": now, "dur": 0.35, "r0": 6.0, "r1": 26.0, "rgb": self.rgb, "double": False})
+        self.ensure_anim_loop()
+        return False
+
+    def trigger_scroll(self, direction: str = "down"):
+        self.wake_up()
+        if not self.animations:
+            return False
+        self.scroll_pulse_start = time.time()
+        self.scroll_dir = -1 if direction == "up" else 1
+        self.ensure_anim_loop()
         return False
 
     def check_idle(self):
-        if time.time() - self.last_activity > 15 and self.get_visible():
-            self.hide()
+        if time.time() - self.last_activity > 15.0 and self.get_visible() and self.fade_mode != "out":
+            if self.animations:
+                self.fade_mode = "out"
+                self.fade_start = time.time()
+                self.ensure_anim_loop()
+            else:
+                self.hide()
+        return True
+
+    def on_anim_tick(self):
+        now = time.time()
+        keep_running = False
+
+        # Fade in / out
+        if self.fade_mode == "in":
+            t = min(1.0, (now - self.fade_start) / 0.15)
+            self.opacity = t
+            if t >= 1.0:
+                self.fade_mode = None
+            else:
+                keep_running = True
+        elif self.fade_mode == "out":
+            t = min(1.0, (now - self.fade_start) / 0.25)
+            self.opacity = 1.0 - t
+            if t >= 1.0:
+                self.fade_mode = None
+                self.hide()
+                self.anim_timer_id = None
+                return False
+            keep_running = True
+
+        # Tilt & spring settle
+        if now - self.last_move_ts > 0.08:
+            self.tilt_target = 0.0
+        self.tilt_rad += (self.tilt_target - self.tilt_rad) * 0.28
+        if abs(self.tilt_rad) > 0.002 or abs(self.tilt_target) > 0.002:
+            keep_running = True
+        else:
+            self.tilt_rad = 0.0
+
+        # Press dip (90ms dip + 140ms spring back)
+        if self.press_start > 0 and now - self.press_start < 0.25:
+            keep_running = True
+
+        # Scroll pulse
+        if self.scroll_pulse_start > 0 and now - self.scroll_pulse_start < 0.25:
+            keep_running = True
+
+        # Active ripples
+        self.ripples = [rp for rp in self.ripples if now - rp["start"] < rp["dur"]]
+        if self.ripples:
+            keep_running = True
+
+        self.queue_draw()
+        if not keep_running:
+            self.anim_timer_id = None
+            return False
         return True
 
     def reload_config(self):
         self.cfg = load_config()
         self.rgb = hex_to_rgb(self.cfg["color"])
-        self.alpha = float(self.cfg.get("alpha", 0.45))
+        self.alpha = float(self.cfg.get("alpha", 0.85))
+        self.glow_strength = float(self.cfg.get("glow", 0.75))
+        self.animations = bool(self.cfg.get("animations", True))
+        self.base_size = float(self.cfg.get("size", 34))
         self.queue_draw()
         return False
 
@@ -143,45 +301,111 @@ class MusePointerOverlay(Gtk.Window):
         cr.set_source_rgba(0, 0, 0, 0)
         cr.paint()
 
+        if self.opacity <= 0.01:
+            return False
+
         cr.set_operator(cairo.OPERATOR_OVER)
         cr.set_line_join(cairo.LINE_JOIN_ROUND)
         cr.set_line_cap(cairo.LINE_CAP_ROUND)
 
+        now = time.time()
+        size = self.effective_size()
         r, g, b = self.rgb
-        a = self.alpha
+        op = self.opacity
 
-        def trace_arrow():
-            pts = [
-                (0.0, 0.0),
-                (0.0, 22.0),
-                (5.4, 17.0),
-                (9.4, 25.5),
-                (12.2, 24.2),
-                (8.2, 15.7),
-                (15.4, 15.7),
-            ]
+        # 1. Click ripples around hotspot (PAD, PAD)
+        for rp in self.ripples:
+            dt = now - rp["start"]
+            if dt < 0 or dt >= rp["dur"]:
+                continue
+            p = dt / rp["dur"]
+            ease = 1.0 - (1.0 - p) ** 3
+            rad = rp["r0"] + (rp["r1"] - rp["r0"]) * ease
+            ra = 0.52 * (1.0 - p) * op
+            rr, rg, rb = rp["rgb"]
             cr.new_path()
-            cr.move_to(PAD + pts[0][0], PAD + pts[0][1])
-            for px, py in pts[1:]:
-                cr.line_to(PAD + px, PAD + py)
-            cr.close_path()
-
-        for width, pass_alpha in [(9.0, a * 0.08), (5.5, a * 0.16), (2.6, a * 0.30)]:
-            trace_arrow()
-            cr.set_source_rgba(r, g, b, pass_alpha)
-            cr.set_line_width(width)
+            cr.arc(PAD, PAD, rad, 0, 2 * math.pi)
+            cr.set_source_rgba(rr, rg, rb, ra)
+            cr.set_line_width(2.2 * (1.0 - 0.5 * p))
             cr.stroke()
+            if rp.get("double") and rad > 9.0:
+                cr.new_path()
+                cr.arc(PAD, PAD, rad * 0.65, 0, 2 * math.pi)
+                cr.set_source_rgba(rr, rg, rb, ra * 0.8)
+                cr.set_line_width(1.6)
+                cr.stroke()
 
-        trace_arrow()
-        grad = cairo.LinearGradient(PAD, PAD, PAD + 15.0, PAD + 25.0)
-        grad.add_color_stop_rgba(0.0, 0.12, 0.16, 0.24, 0.96)
-        grad.add_color_stop_rgba(1.0, 0.05, 0.07, 0.12, 0.96)
+        # Scroll pulse
+        if self.scroll_pulse_start > 0:
+            sdt = now - self.scroll_pulse_start
+            if sdt < 0.25:
+                sp = sdt / 0.25
+                sy_off = self.scroll_dir * 10.0 * sp
+                sa = 0.55 * (1.0 - sp) * op
+                cr.new_path()
+                cr.arc(PAD + 4.0, PAD + 4.0 + sy_off, 3.2, 0, 2 * math.pi)
+                cr.set_source_rgba(r, g, b, sa)
+                cr.fill()
+
+        # Press dip scale pivoting at tip (PAD, PAD)
+        scale = 1.0
+        if self.press_start > 0:
+            pdt = now - self.press_start
+            if pdt < 0.09:
+                scale = 1.0 - 0.08 * (pdt / 0.09)
+            elif pdt < 0.23:
+                t = (pdt - 0.09) / 0.14
+                scale = 0.92 + 0.08 * (1.0 - (1.0 - t) ** 2)
+
+        # 2. Drop shadow offset (0, 4) with soft multi-pass blur
+        cr.save()
+        cr.translate(PAD, PAD + 4.0)
+        cr.rotate(self.tilt_rad)
+        cr.scale(scale, scale)
+        for sw, sa in [(7.0, 0.05), (4.5, 0.09), (2.2, 0.16)]:
+            trace_modern_arrow(cr, size)
+            cr.set_source_rgba(0.0, 0.0, 0.0, sa * op)
+            cr.set_line_width(sw)
+            cr.stroke()
+        trace_modern_arrow(cr, size)
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.22 * op)
+        cr.fill()
+        cr.restore()
+
+        # 3. Real soft blue contour glow (multi-pass gaussian-like falloff)
+        cr.save()
+        cr.translate(PAD, PAD)
+        cr.rotate(self.tilt_rad)
+        cr.scale(scale, scale)
+        gs = max(0.0, min(1.0, self.glow_strength)) * op
+        if gs > 0.01:
+            glow_layers = [
+                (20.0, 0.025),
+                (16.0, 0.040),
+                (12.5, 0.065),
+                (9.5, 0.095),
+                (6.8, 0.140),
+                (4.4, 0.200),
+                (2.4, 0.280),
+            ]
+            for gw, ga in glow_layers:
+                trace_modern_arrow(cr, size)
+                cr.set_source_rgba(r, g, b, ga * gs)
+                cr.set_line_width(gw)
+                cr.stroke()
+
+        # 4. Modern white gradient body (#FFFFFF -> #E8EEF7) + crisp dark border
+        trace_modern_arrow(cr, size)
+        grad = cairo.LinearGradient(0.0, 0.0, 0.0, size)
+        grad.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.98 * op)
+        grad.add_color_stop_rgba(1.0, 0.91, 0.933, 0.969, 0.98 * op)
         cr.set_source(grad)
         cr.fill_preserve()
 
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.94)
-        cr.set_line_width(1.3)
+        cr.set_source_rgba(0.06, 0.09, 0.16, 0.88 * op)
+        cr.set_line_width(1.25)
         cr.stroke()
+        cr.restore()
 
         return False
 
@@ -211,9 +435,13 @@ def start_ipc_server(win: MusePointerOverlay):
                 req = json.loads(data)
                 cmd = req.get("cmd")
                 if cmd == "move":
-                    x = int(req["x"])
-                    y = int(req["y"])
-                    GLib.idle_add(win.set_virtual_pos, x, y)
+                    GLib.idle_add(win.set_virtual_pos, int(req["x"]), int(req["y"]))
+                    conn.sendall(b'{"ok":true}\n')
+                elif cmd == "click":
+                    GLib.idle_add(win.trigger_click, str(req.get("kind", "left")))
+                    conn.sendall(b'{"ok":true}\n')
+                elif cmd == "scroll":
+                    GLib.idle_add(win.trigger_scroll, str(req.get("direction", "down")))
                     conn.sendall(b'{"ok":true}\n')
                 elif cmd == "pos":
                     resp = json.dumps({"x": win.mx, "y": win.my}) + "\n"

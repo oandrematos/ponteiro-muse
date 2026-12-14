@@ -123,9 +123,10 @@ namespace PonteiroMuse
             finally { SetCursorPos(orig.X, orig.Y); }
         }
 
-        private static void DoClick(string btn)
+        private static void DoClick(string btn, string kind = null)
         {
             var pos = GetMusePos();
+            try { Ipc("click " + (kind ?? btn)); } catch { }
             WithCursorPreserved(() =>
             {
                 SetCursorPos(pos.Item1, pos.Item2);
@@ -218,7 +219,15 @@ namespace PonteiroMuse
                     }
                     if (cmd == "double-click" || cmd == "dblclick")
                     {
-                        DoClick("left"); Thread.Sleep(70); DoClick("left");
+                        try { Ipc("click double"); } catch { }
+                        WithCursorPreserved(() =>
+                        {
+                            var pos = GetMusePos();
+                            SetCursorPos(pos.Item1, pos.Item2);
+                            mouse_event(MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
+                            Thread.Sleep(70);
+                            mouse_event(MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
+                        });
                     }
                     else if (cmd == "right-click" || cmd == "rclick")
                     {
@@ -235,6 +244,7 @@ namespace PonteiroMuse
                     string dir = args[1].ToLowerInvariant();
                     int amt = args.Length >= 3 ? int.Parse(args[2]) : 3;
                     var pos = GetMusePos();
+                    try { Ipc("scroll " + dir); } catch { }
                     WithCursorPreserved(() =>
                     {
                         SetCursorPos(pos.Item1, pos.Item2);

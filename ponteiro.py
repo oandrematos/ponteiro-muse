@@ -346,24 +346,40 @@ def cmd_click(args):
     maybe_move_at(args)
     mx, my = get_muse_pos()
     btn = {"left": 1, "middle": 2, "right": 3}[args.button]
+    try:
+        ipc_call({"cmd": "click", "kind": "right" if btn == 3 else "left"})
+    except Exception:
+        pass
     x11_send_click(mx, my, button=btn)
 
 
 def cmd_dblclick(args):
     maybe_move_at(args)
     mx, my = get_muse_pos()
+    try:
+        ipc_call({"cmd": "click", "kind": "double"})
+    except Exception:
+        pass
     x11_send_click(mx, my, button=1, repeat=2, delay_ms=70)
 
 
 def cmd_rclick(args):
     maybe_move_at(args)
     mx, my = get_muse_pos()
+    try:
+        ipc_call({"cmd": "click", "kind": "right"})
+    except Exception:
+        pass
     x11_send_click(mx, my, button=3)
 
 
 def cmd_scroll(args):
     mx, my = get_muse_pos()
     btn = {"up": 4, "down": 5, "left": 6, "right": 7}[args.direction]
+    try:
+        ipc_call({"cmd": "scroll", "direction": args.direction})
+    except Exception:
+        pass
     for _ in range(args.amount):
         x11_send_click(mx, my, button=btn)
         time.sleep(random.uniform(0.025, 0.05))
