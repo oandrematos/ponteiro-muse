@@ -1,0 +1,23 @@
+{
+  "id": "invincible",
+  "name": "Invincible (Série Animada)",
+  "default_size": 118,
+  "hotspots": {
+    "fly": [
+      0.88,
+      0.12
+    ],
+    "touch": [
+      0.97,
+      0.56
+    ],
+    "punch": [
+      0.96,
+      0.36
+    ],
+    "stand": [
+      0.5,
+      0.98
+    ]
+  }
+}

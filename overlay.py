@@ -24,6 +24,7 @@ from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
 import xcursor  # noqa: E402
 import invincible  # noqa: E402
+import characters  # noqa: E402
 
 CONFIG_DIR = Path.home() / ".config" / "ponteiro-muse"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -115,6 +116,8 @@ class MusePointerOverlay(Gtk.Window):
         self.style = str(self.cfg.get("style", "codex-black"))
         self.permanent = bool(self.cfg.get("permanent", True))
         self.custom_cursor = None
+        self.char_pack = None
+        self.facing = 1
         self.load_style_surface()
 
         self.auto_active = False
@@ -180,14 +183,18 @@ class MusePointerOverlay(Gtk.Window):
         # Idle auto-hide check every 1s (0% CPU overhead)
         GLib.timeout_add(1000, self.check_idle)
 
+    def is_character_style(self) -> bool:
+        return self.char_pack is not None or self.style == "invincible"
+
     def win_metrics(self) -> tuple[int, int, int]:
-        if self.style == "invincible":
-            return 150, 300, 300
+        if self.is_character_style():
+            return 170, 340, 340
         return PAD, WIN_W, WIN_H
 
     def effective_size(self) -> float:
-        if self.style == "invincible":
-            return max(72.0, min(140.0, self.base_size * 3.1 if self.base_size < 55 else self.base_size))
+        if self.is_character_style():
+            dflt = self.char_pack.default_size if self.char_pack else 110.0
+            return max(72.0, min(160.0, dflt if self.base_size < 55 else self.base_size))
         scale_factor = self.get_scale_factor() or 1
         if scale_factor >= 2:
             return self.base_size
@@ -237,7 +244,11 @@ class MusePointerOverlay(Gtk.Window):
         self.move(x - pad, y - pad)
 
         if self.animations and (abs(dx) + abs(dy) > 1):
-            max_tilt = math.radians(16.0 if self.style == "invincible" else 8.0)
+            if dx < -2:
+                self.facing = -1
+            elif dx > 2:
+                self.facing = 1
+            max_tilt = math.radians(14.0 if self.is_character_style() else 8.0)
             self.tilt_target = max(-max_tilt, min(max_tilt, dx * 0.0045))
             self.last_move_ts = time.time()
             self.ensure_anim_loop()
@@ -300,7 +311,7 @@ class MusePointerOverlay(Gtk.Window):
         now = time.time()
         scr = self.get_screen()
         sw, sh = scr.get_width(), scr.get_height()
-        choices = [k for k in ("fly", "walk", "sit", "hang", "climb", "jump", "flip", "wave") if k != self.auto_last_kind]
+        choices = [k for k in ("fly", "walk", "sit", "hang", "climb", "jump", "flip", "wave", "sleep") if k != self.auto_last_kind]
         kind = random.choice(choices)
         self.auto_last_kind = kind
         self.auto_pose = kind
@@ -335,13 +346,17 @@ class MusePointerOverlay(Gtk.Window):
         elif kind == "flip":
             self.auto_tx, self.auto_ty = self.mx, self.my
             self.auto_dur = 0.72
+        elif kind == "sleep":
+            self.auto_tx = random.randint(plat["x1"], max(plat["x1"] + 20, plat["x2"]))
+            self.auto_ty = plat["y"]
+            self.auto_dur = random.uniform(3.0, 4.5)
         else:
             self.auto_tx, self.auto_ty = self.mx, self.my
             self.auto_dur = random.uniform(1.4, 2.0)
 
     def check_idle(self):
         idle_sec = time.time() - self.last_activity
-        if self.style == "invincible" and self.permanent:
+        if self.is_character_style() and self.permanent:
             if idle_sec > 4.0 and not self.auto_active and self.get_visible():
                 self.auto_active = True
                 self.auto_pause_until = 0.0
@@ -401,7 +416,7 @@ class MusePointerOverlay(Gtk.Window):
         if self.ripples:
             keep_running = True
 
-        if self.style == "invincible" and self.get_visible() and self.animations:
+        if self.is_character_style() and self.get_visible() and self.animations:
             keep_running = True
             if self.auto_active:
                 if now < self.auto_pause_until:
@@ -414,11 +429,15 @@ class MusePointerOverlay(Gtk.Window):
                     ny = int(round(self.auto_sy + (self.auto_ty - self.auto_sy) * ease + arc_y))
                     if nx != self.mx or ny != self.my:
                         dx = nx - self.mx
+                        if dx < -1:
+                            self.facing = -1
+                        elif dx > 1:
+                            self.facing = 1
                         self.mx, self.my = nx, ny
                         pad, _, _ = self.win_metrics()
                         self.move(nx - pad, ny - pad)
                         if self.auto_pose == "fly":
-                            self.tilt_target = max(-0.28, min(0.28, dx * 0.02))
+                            self.tilt_target = max(-0.24, min(0.24, dx * 0.02))
                             self.last_move_ts = now
                     if p >= 1.0:
                         self.auto_pause_until = now + random.uniform(0.6, 1.8)
@@ -432,7 +451,17 @@ class MusePointerOverlay(Gtk.Window):
 
     def load_style_surface(self):
         self.custom_cursor = None
+        self.char_pack = None
         if self.style in ("codex-black", "codex-white"):
+            return
+        pack_ids = {pid for pid, _ in characters.list_character_packs()}
+        if self.style in pack_ids:
+            try:
+                self.char_pack = characters.CharacterPack(self.style)
+                return
+            except Exception:
+                self.char_pack = None
+        if self.style == "invincible":
             return
         themes = dict(xcursor.list_cursor_themes())
         cpath = themes.get(self.style)
@@ -515,31 +544,38 @@ class MusePointerOverlay(Gtk.Window):
                 cr.set_line_width(1.6)
                 cr.stroke()
 
-        if self.style == "invincible":
+        if self.is_character_style():
             pose = "idle"
             pose_p = 0.0
             if self.press_start > 0:
                 pdt = now - self.press_start
-                dur = 0.32 if self.press_kind in ("right", "double") else 0.26
+                dur = 0.34 if self.press_kind in ("right", "double") else 0.28
                 if pdt < dur:
                     pose = "punch" if self.press_kind in ("right", "double") else "touch"
                     pose_p = pdt / dur
             elif self.scroll_pulse_start > 0 and now - self.scroll_pulse_start < 0.25:
                 pose = "scroll"
                 pose_p = (now - self.scroll_pulse_start) / 0.25
-            elif self.auto_active and self.auto_pose in ("walk", "sit", "hang", "climb", "jump", "flip", "wave", "fly"):
+            elif self.auto_active and self.auto_pose in ("walk", "sit", "hang", "climb", "jump", "flip", "wave", "sleep", "fly"):
                 pose = self.auto_pose
                 pose_p = min(1.0, (now - self.auto_start) / max(0.1, self.auto_dur))
             elif now - self.last_move_ts < 0.15:
                 pose = "fly"
-            side_off = 28.0 if now < self.aside_until else 0.0
+            side_off = 32.0 if now < self.aside_until else 0.0
             cr.save()
             cr.translate(pad, pad)
-            invincible.draw_invincible(
-                cr, size, now, op, (r, g, b), self.glow_strength,
-                tilt_rad=self.tilt_rad, pose=pose, pose_p=pose_p,
-                scroll_dir=self.scroll_dir, side_offset=side_off,
-            )
+            if self.char_pack is not None:
+                self.char_pack.draw(
+                    cr, size, now, op, (r, g, b), self.glow_strength,
+                    tilt_rad=self.tilt_rad, facing=self.facing, pose=pose, pose_p=pose_p,
+                    scroll_dir=self.scroll_dir, side_offset=side_off,
+                )
+            else:
+                invincible.draw_invincible(
+                    cr, size, now, op, (r, g, b), self.glow_strength,
+                    tilt_rad=self.tilt_rad, pose=pose, pose_p=pose_p,
+                    scroll_dir=self.scroll_dir, side_offset=side_off,
+                )
             cr.restore()
             return True
 

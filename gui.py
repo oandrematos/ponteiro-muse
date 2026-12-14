@@ -19,6 +19,7 @@ from gi.repository import Gdk, Gtk  # noqa: E402
 import overlay  # noqa: E402
 import xcursor  # noqa: E402
 import invincible  # noqa: E402
+import characters  # noqa: E402
 
 CONFIG_FILE = overlay.CONFIG_FILE
 SOCK_FILE = overlay.SOCK_FILE
@@ -63,10 +64,12 @@ class ConfigWindow(Gtk.Window):
         # 1. Style / Theme
         grid.attach(Gtk.Label(label="Estilo / Tema:", xalign=0), 0, 0, 1, 1)
         self.style_combo = Gtk.ComboBoxText()
-        self.style_ids = ["codex-black", "codex-white", "invincible"]
+        self.style_ids = ["codex-black", "codex-white"]
         self.style_combo.append("codex-black", "Codex Preto (Padrão)")
         self.style_combo.append("codex-white", "Branco Moderno")
-        self.style_combo.append("invincible", "Invincible (Herói Voador)")
+        for cid, cname in characters.list_character_packs():
+            self.style_ids.append(cid)
+            self.style_combo.append(cid, f"Personagem: {cname}")
         for name, _ in self.themes:
             self.style_ids.append(name)
             self.style_combo.append(name, f"Sistema: {name}")
@@ -155,6 +158,16 @@ class ConfigWindow(Gtk.Window):
         r, g, b = overlay.hex_to_rgb(self.cfg.get("color", "#3B82F6"))
         gs = float(self.cfg.get("glow", 0.75))
         style = self.cfg.get("style", "codex-black")
+
+        pack_ids = {pid for pid, _ in characters.list_character_packs()}
+        if style in pack_ids:
+            cr.save()
+            cr.translate(alloc.width / 2.0 + 18.0, alloc.height / 2.0 + 36.0)
+            pk = characters.CharacterPack(style)
+            ch_sz = max(72.0, min(110.0, size if size >= 55 else 96.0))
+            pk.draw(cr, ch_sz, 0.0, 1.0, (r, g, b), gs, pose="stand")
+            cr.restore()
+            return False
 
         if style == "invincible":
             cr.save()
