@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """
-Pluggable 60fps Character Pack Engine for Ponteiro (Muse) — v1.5.1
-- Zero blue aura glow on characters (clean anime/game cel-shaded art).
-- Smooth pose cross-fade blending (no abrupt cuts between states).
-- Continuous 60fps breathing, hover, tilt, stride bounce, and squash & stretch.
+Pluggable 60fps Living Character Engine for Ponteiro (Muse) — v1.6.0
+Inspired by Celeste (spring-damper squash & stretch, follow-through, particles),
+Fidget, Shimeji-Desktop, hermes-chan, and Gnomelets.
+- True 60fps sub-frame cross-fade between animation frames (zero choppy snapping).
+- Hooke's law spring-damper scale (F = -k*x - c*v) for organic landings, jumps, dodges & punches.
+- 60fps particle system (landing dust puffs, sonic boost air-rings, punch sparks, sleep Zzz).
+- Zero blue glow around characters.
 """
 
 import json
 import math
+import random
 from pathlib import Path
 
 import cairo
@@ -41,6 +45,13 @@ class CharacterPack:
         self.surfaces: dict[str, cairo.ImageSurface] = {}
         self.animations: dict[str, tuple[list[cairo.ImageSurface], float]] = {}
 
+        # Spring-damper squash & stretch state (Hooke's law: F = -k*x - c*v)
+        self.sx = 1.0
+        self.sy = 1.0
+        self.svx = 0.0
+        self.svy = 0.0
+        self._last_tick = 0.0
+
         # Smooth cross-fade state between poses
         self._last_pose = "idle"
         self._prev_surf = None
@@ -48,7 +59,10 @@ class CharacterPack:
         self._blend_start = 0.0
         self._blend_dur = 0.14
 
-        for pose_key in ("fly", "touch", "punch", "stand"):
+        # 60fps Particle pool: {kind, x, y, vx, vy, r, start, dur}
+        self.particles: list[dict] = []
+
+        for pose_key in ("fly", "touch", "punch", "stand", "sit", "hang", "climb", "sleep"):
             p = self.folder / f"{pose_key}.png"
             if p.is_file():
                 self.surfaces[pose_key] = cairo.ImageSurface.create_from_png(str(p))
@@ -62,27 +76,88 @@ class CharacterPack:
             if frames:
                 self.animations[anim_key] = (frames, float(cfg.get("fps", 10.0)))
 
-    def _pick_surface(self, pose: str, t_now: float) -> tuple[cairo.ImageSurface, str]:
-        if pose == "touch":
-            key = "touch"
-        elif pose == "punch":
-            key = "punch"
-        elif pose == "walk" and "walk" in self.animations:
-            frames, fps = self.animations["walk"]
-            idx = int(t_now * fps) % len(frames)
-            return frames[idx], "walk"
-        elif pose in ("fly", "idle", "jump", "flip", "climb", "hang") and "fly" in self.animations:
-            frames, fps = self.animations["fly"]
-            speed = fps * (1.25 if pose in ("fly", "jump") else 0.78)
-            idx = int(t_now * speed) % len(frames)
-            return frames[idx], "fly"
-        elif pose in ("walk", "sit", "sleep", "wave"):
-            key = "stand"
-        else:
-            key = "fly"
+    def trigger_squash(self, target_sx: float, target_sy: float):
+        """Inject Celeste-style volume-preserving squash/stretch impulse into spring."""
+        self.sx = target_sx
+        self.sy = target_sy
+        self.svx = (1.0 - target_sx) * 4.0
+        self.svy = (1.0 - target_sy) * 4.0
 
+    def spawn_dust(self, t_now: float, count: int = 6, y_off: float = 0.0):
+        for i in range(count):
+            ang = math.pi + random.uniform(-0.45, 0.45) if i % 2 == 0 else random.uniform(-0.45, 0.45)
+            spd = random.uniform(35.0, 95.0)
+            self.particles.append({
+                "kind": "dust",
+                "x": random.uniform(-8.0, 8.0),
+                "y": y_off,
+                "vx": math.cos(ang) * spd,
+                "vy": -abs(math.sin(ang) * spd) - random.uniform(10.0, 30.0),
+                "r": random.uniform(3.5, 7.5),
+                "start": t_now,
+                "dur": random.uniform(0.28, 0.48),
+            })
+
+    def spawn_sonic_ring(self, t_now: float, facing: int = 1):
+        self.particles.append({
+            "kind": "ring",
+            "x": -facing * 18.0,
+            "y": -20.0,
+            "vx": -facing * 45.0,
+            "vy": 0.0,
+            "r": 12.0,
+            "start": t_now,
+            "dur": 0.30,
+        })
+
+    def _step_physics(self, t_now: float):
+        if self._last_tick <= 0.0:
+            self._last_tick = t_now
+            return
+        dt = min(0.05, max(0.001, t_now - self._last_tick))
+        self._last_tick = t_now
+
+        # Hooke's law spring-damper returning (sx, sy) elastically to (1.0, 1.0)
+        k, c = 260.0, 18.0
+        ax = -k * (self.sx - 1.0) - c * self.svx
+        ay = -k * (self.sy - 1.0) - c * self.svy
+        self.svx += ax * dt
+        self.svy += ay * dt
+        self.sx += self.svx * dt
+        self.sy += self.svy * dt
+
+        # Update particles
+        alive = []
+        for p in self.particles:
+            if t_now - p["start"] < p["dur"]:
+                p["x"] += p["vx"] * dt
+                p["y"] += p["vy"] * dt
+                p["vx"] *= 0.94
+                p["vy"] *= 0.94
+                alive.append(p)
+        self.particles = alive
+
+    def _pick_frames(self, pose: str, t_now: float) -> tuple[cairo.ImageSurface, cairo.ImageSurface | None, float, str]:
+        """Return (surf_a, surf_b_or_None, frac, hotspot_key) for silky 60fps intra-cycle blending."""
+        if pose in ("touch", "punch", "sit", "hang", "climb", "sleep") and pose in self.surfaces:
+            return self.surfaces[pose], None, 0.0, pose
+        if pose == "walk" and "walk" in self.animations:
+            frames, fps = self.animations["walk"]
+            fpos = t_now * fps
+            i0 = int(fpos) % len(frames)
+            i1 = (i0 + 1) % len(frames)
+            return frames[i0], frames[i1], fpos - math.floor(fpos), "walk"
+        if pose in ("fly", "idle", "jump", "flip", "fall", "dodge") and "fly" in self.animations:
+            frames, fps = self.animations["fly"]
+            speed = fps * (1.35 if pose in ("fly", "jump", "dodge") else 0.72)
+            fpos = t_now * speed
+            i0 = int(fpos) % len(frames)
+            i1 = (i0 + 1) % len(frames)
+            return frames[i0], frames[i1], fpos - math.floor(fpos), "fly"
+
+        key = "stand" if pose in ("walk", "sit", "sleep", "wave") else "fly"
         surf = self.surfaces.get(key) or self.surfaces.get("fly") or next(iter(self.surfaces.values()))
-        return surf, key
+        return surf, None, 0.0, key
 
     def _paint_sprite(
         self,
@@ -97,6 +172,8 @@ class CharacterPack:
         scale_y: float,
         alpha: float,
     ):
+        if alpha <= 0.01:
+            return
         sw, sh = surf.get_width(), surf.get_height()
         ref_dim = max(sw * 0.85, sh) if key == "fly" else sh
         sc = size / float(max(1.0, ref_dim))
@@ -126,80 +203,110 @@ class CharacterPack:
         pose_p: float = 0.0,
         scroll_dir: int = 1,
         side_offset: float = 0.0,
+        speed_mag: float = 0.0,
     ):
-        surf, key = self._pick_surface(pose, t_now)
+        self._step_physics(t_now)
+
+        surf_a, surf_b, frac, key = self._pick_frames(pose, t_now)
         if pose != self._last_pose:
-            self._prev_surf, self._prev_key = self._pick_surface(self._last_pose, t_now)
+            prev_a, _, _, prev_k = self._pick_frames(self._last_pose, t_now)
+            self._prev_surf, self._prev_key = prev_a, prev_k
             self._blend_start = t_now
             self._last_pose = pose
+            # State-driven Celeste squash/stretch impulses
+            if pose in ("walk", "sit", "sleep"):
+                self.trigger_squash(1.20, 0.82)
+                self.spawn_dust(t_now, count=6, y_off=0.0)
+            elif pose in ("jump", "dodge"):
+                self.trigger_squash(0.84, 1.20)
+                self.spawn_sonic_ring(t_now, facing)
+            elif pose == "punch":
+                self.trigger_squash(1.18, 0.86)
+            elif pose == "touch":
+                self.trigger_squash(1.10, 0.92)
 
-        # Continuous 60fps breathing, hover, stride & sway (never static)
-        breath = math.sin(t_now * 4.2) * 0.025
-        bob = math.sin(t_now * 3.6) * 4.5 if pose in ("idle", "fly", "wave", "sleep") else 0.0
-        sway_rot = math.sin(t_now * 2.8) * 0.045 if pose in ("idle", "hang", "wave") else 0.0
+        # Continuous 60fps living motion (breathing, hover, sway, speed-stretch)
+        breath = math.sin(t_now * 4.0) * 0.022
+        bob = math.sin(t_now * 3.4) * 4.5 if pose in ("idle", "fly", "wave") else 0.0
+        sway_rot = math.sin(t_now * 2.6) * 0.05 if pose in ("idle", "hang", "wave") else 0.0
         walk_bob = abs(math.sin(t_now * 11.0)) * -5.0 if pose == "walk" else 0.0
-        walk_tilt = math.sin(t_now * 11.0) * 0.06 if pose == "walk" else 0.0
-        climb_bob = math.sin(t_now * 9.0) * 4.0 if pose == "climb" else 0.0
+        walk_tilt = math.sin(t_now * 11.0) * 0.055 if pose == "walk" else 0.0
+        climb_bob = math.sin(t_now * 9.0) * 3.5 if pose == "climb" else 0.0
         extra_rot = (pose_p * 2.0 * math.pi) if pose == "flip" else 0.0
 
-        scale_x = float(facing) * (1.0 - breath * 0.5)
-        scale_y = 1.0 + breath
-
-        if pose == "touch":
-            lung = math.sin(min(1.0, pose_p) * math.pi)
-            scale_x *= 1.0 + 0.08 * lung
-            scale_y *= 1.0 - 0.05 * lung
-        elif pose == "punch":
-            lung = math.sin(min(1.0, pose_p) * math.pi)
-            scale_x *= 1.0 + 0.12 * lung
-            scale_y *= 1.0 - 0.06 * lung
-        elif pose == "jump":
-            stretch = math.sin(min(1.0, pose_p) * math.pi)
-            scale_x *= 1.0 - 0.05 * stretch
-            scale_y *= 1.0 + 0.08 * stretch
+        # Velocity-based speed stretch (Celeste principle: keep volume constant)
+        spd_stretch = min(0.14, speed_mag / 3200.0)
+        scale_x = float(facing) * self.sx * (1.0 + spd_stretch - breath * 0.5)
+        scale_y = self.sy * (1.0 - spd_stretch * 0.6 + breath)
 
         ox = side_offset if pose in ("idle", "fly") else 0.0
         oy = bob + walk_bob + climb_bob + (scroll_dir * 7.0 * math.sin(pose_p * math.pi) if pose == "scroll" else 0.0)
-        if pose == "hang":
+        if pose == "hang" and "hang" not in self.surfaces:
             oy += size * 0.55
 
         rot = tilt_rad + walk_tilt + sway_rot + extra_rot
 
-        # Subtle neutral white wind streaks during fast flight/jump (no blue glow)
-        if pose in ("fly", "jump") and op > 0.2:
+        # Subtle neutral white wind streaks during fast flight/jump/dodge
+        if pose in ("fly", "jump", "dodge", "fall") and speed_mag > 120.0 and op > 0.2:
             cr.save()
-            for i in range(3):
-                wp = (t_now * 3.8 + i * 0.33) % 1.0
-                wx = (-facing) * (20.0 + wp * 64.0)
-                wy = -size * 0.35 + (i - 1.0) * 16.0
-                wa = math.sin(wp * math.pi) * 0.35 * op
+            for i in range(4):
+                wp = (t_now * 4.2 + i * 0.26) % 1.0
+                wx = (-facing) * (20.0 + wp * 72.0)
+                wy = -size * 0.35 + (i - 1.5) * 15.0
+                wa = math.sin(wp * math.pi) * 0.36 * op
                 cr.new_path()
                 cr.move_to(wx, wy)
-                cr.line_to(wx - facing * 20.0, wy + 3.0)
-                cr.set_source_rgba(0.95, 0.96, 0.98, wa)
+                cr.line_to(wx - facing * 24.0, wy + 2.0)
+                cr.set_source_rgba(0.96, 0.97, 0.99, wa)
                 cr.set_line_width(1.6)
                 cr.set_line_cap(cairo.LINE_CAP_ROUND)
                 cr.stroke()
             cr.restore()
 
-        # Smooth cross-fade transition between previous pose and current pose (140ms)
+        # Render 60fps particles (landing dust puffs & sonic rings)
+        for p in self.particles:
+            pp = (t_now - p["start"]) / p["dur"]
+            pa = (1.0 - pp) * op
+            if p["kind"] == "dust":
+                cr.new_path()
+                cr.arc(p["x"], p["y"], p["r"] * (0.6 + 0.9 * pp), 0, 2 * math.pi)
+                cr.set_source_rgba(0.92, 0.94, 0.97, 0.45 * pa)
+                cr.fill()
+            elif p["kind"] == "ring":
+                cr.new_path()
+                cr.save()
+                cr.translate(p["x"], p["y"])
+                cr.scale(0.5, 1.2)
+                cr.arc(0, 0, p["r"] * (1.0 + 2.0 * pp), 0, 2 * math.pi)
+                cr.restore()
+                cr.set_source_rgba(0.96, 0.98, 1.0, 0.50 * pa)
+                cr.set_line_width(2.0 * (1.0 - 0.5 * pp))
+                cr.stroke()
+
+        # Smooth cross-fade between previous pose and current pose, plus intra-frame smooth blending!
         blend_p = min(1.0, (t_now - self._blend_start) / self._blend_dur) if self._prev_surf is not None else 1.0
         if blend_p < 1.0 and self._prev_surf is not None:
             self._paint_sprite(cr, self._prev_surf, self._prev_key, size, ox, oy, rot, scale_x, scale_y, op * (1.0 - blend_p))
-            self._paint_sprite(cr, surf, key, size, ox, oy, rot, scale_x, scale_y, op * blend_p)
+            self._paint_sprite(cr, surf_a, key, size, ox, oy, rot, scale_x, scale_y, op * blend_p)
         else:
             self._prev_surf = None
-            self._paint_sprite(cr, surf, key, size, ox, oy, rot, scale_x, scale_y, op)
+            if surf_b is not None and 0.15 < frac < 0.85:
+                # Subtle 60fps intra-cycle cross-fade eliminates stepping between keyframes
+                w_b = (frac - 0.15) / 0.70
+                self._paint_sprite(cr, surf_a, key, size, ox, oy, rot, scale_x, scale_y, op * (1.0 - w_b * 0.45))
+                self._paint_sprite(cr, surf_b, key, size, ox, oy, rot, scale_x, scale_y, op * (w_b * 0.85))
+            else:
+                self._paint_sprite(cr, surf_a, key, size, ox, oy, rot, scale_x, scale_y, op)
 
         # Animated Zzz bubbles when sleeping
         if pose == "sleep":
             cr.save()
             cr.select_font_face("Sans", cairo.FONT_SLANT_ITALIC, cairo.FONT_WEIGHT_BOLD)
             for idx_z in range(3):
-                zp = (t_now * 0.7 + idx_z * 0.33) % 1.0
-                zx = 14.0 + zp * 18.0 + math.sin(zp * 6.0) * 3.0
-                zy = -size * 0.85 - zp * 26.0
-                za = (1.0 - zp) * 0.9 * op
+                zp = (t_now * 0.65 + idx_z * 0.33) % 1.0
+                zx = 14.0 + zp * 20.0 + math.sin(zp * 6.0) * 3.5
+                zy = -size * 0.65 - zp * 28.0
+                za = (1.0 - zp) * 0.92 * op
                 cr.set_font_size(10.0 + idx_z * 3.0)
                 cr.set_source_rgba(0.95, 0.98, 1.0, za)
                 cr.move_to(zx, zy)
@@ -208,17 +315,17 @@ class CharacterPack:
 
         # Comic impact burst at (0, 0) during punch
         if pose == "punch" and pose_p < 1.0:
-            burst_r = 16.0 + 30.0 * pose_p
+            burst_r = 16.0 + 34.0 * pose_p
             ba = (1.0 - pose_p) * op
             cr.save()
             for i in range(10):
                 ang = i * (math.pi / 5.0) + 0.15
-                r1 = burst_r * 0.42
+                r1 = burst_r * 0.40
                 r2 = burst_r * (1.0 if i % 2 == 0 else 0.72)
                 cr.new_path()
                 cr.move_to(math.cos(ang) * r1, math.sin(ang) * r1)
                 cr.line_to(math.cos(ang) * r2, math.sin(ang) * r2)
-                cr.set_source_rgba(0.98, 0.88, 0.18, 0.92 * ba)
+                cr.set_source_rgba(0.98, 0.88, 0.18, 0.94 * ba)
                 cr.set_line_width(3.2)
                 cr.set_line_cap(cairo.LINE_CAP_ROUND)
                 cr.stroke()

@@ -124,6 +124,9 @@ class MusePointerOverlay(Gtk.Window):
         self.auto_pose = None
         self.auto_next_pose = None
         self.auto_next_plat = None
+        self.auto_win_id = None
+        self.auto_win_rect = None
+        self.auto_last_win_poll = 0.0
         self.auto_last_kind = ""
         self.auto_start = 0.0
         self.auto_dur = 1.0
@@ -132,6 +135,21 @@ class MusePointerOverlay(Gtk.Window):
         self.auto_tx = init_x
         self.auto_ty = init_y
         self.auto_pause_until = 0.0
+
+        # Real 60fps 2D physics state (Celeste / Gnomelets / Shimeji)
+        self.fx = float(init_x)
+        self.fy = float(init_y)
+        self.vx = 0.0
+        self.vy = 0.0
+        self.phys_last_t = time.time()
+        self.last_user_mx = -1
+        self.last_user_my = -1
+        self.last_mouse_poll = 0.0
+        self.dodge_cooldown_until = 0.0
+        try:
+            self.gdk_pointer = Gdk.Display.get_default().get_default_seat().get_pointer()
+        except Exception:
+            self.gdk_pointer = None
 
         self.mx = init_x
         self.my = init_y
@@ -241,6 +259,10 @@ class MusePointerOverlay(Gtk.Window):
         dy = y - self.my
         self.mx = x
         self.my = y
+        self.fx = float(x)
+        self.fy = float(y)
+        self.vx = dx * 30.0
+        self.vy = dy * 30.0
         self.wake_up()
         pad, _, _ = self.win_metrics()
         self.move(x - pad, y - pad)
@@ -315,12 +337,27 @@ class MusePointerOverlay(Gtk.Window):
             pass
         return platforms
 
+    def _query_window_rect(self, win_id: str) -> tuple[int, int, int, int] | None:
+        if not win_id or win_id == "dock":
+            return None
+        try:
+            out = subprocess.check_output(["wmctrl", "-lG"], stderr=subprocess.DEVNULL, text=True, timeout=0.25)
+            sf = self.get_scale_factor() or 1
+            for line in out.splitlines():
+                parts = line.split(None, 7)
+                if len(parts) >= 7 and parts[0] == win_id:
+                    return int(parts[2]) // sf, int(parts[3]) // sf, int(parts[4]) // sf, int(parts[5]) // sf
+        except Exception:
+            pass
+        return None
+
     def pick_next_auto_action(self):
         now = time.time()
         scr = self.get_screen()
         sw, sh = scr.get_width(), scr.get_height()
         m = int(self.effective_size() * 0.85) if self.is_character_style() else 60
-        self.auto_sx, self.auto_sy = self.clamp_to_screen(self.mx, self.my)
+        self.auto_sx, self.auto_sy = self.clamp_to_screen(int(round(self.fx)), int(round(self.fy)))
+        self.fx, self.fy = float(self.auto_sx), float(self.auto_sy)
 
         # If we just finished flying to a platform, now perform the queued action there (zero teleport!)
         if self.auto_next_pose is not None:
@@ -330,41 +367,52 @@ class MusePointerOverlay(Gtk.Window):
             self.auto_next_plat = None
             self.auto_pose = kind
             self.auto_start = now
+            self.vx, self.vy = 0.0, 0.0
+            self.auto_win_id = plat["id"] if plat else None
+            self.auto_win_rect = self._query_window_rect(self.auto_win_id) if self.auto_win_id else None
             if kind == "walk" and plat:
                 self.auto_tx = random.randint(plat["x1"], max(plat["x1"] + 20, plat["x2"]))
                 self.auto_ty = plat["y"]
-                self.auto_dur = max(0.8, min(2.4, abs(self.auto_tx - self.auto_sx) / 140.0))
+                self.auto_dur = max(0.9, min(2.6, abs(self.auto_tx - self.auto_sx) / 130.0))
             elif kind == "climb" and plat:
                 self.auto_tx = self.auto_sx
                 self.auto_ty = max(m, plat["y"])
-                self.auto_dur = max(0.9, min(2.2, abs(self.auto_ty - self.auto_sy) / 90.0))
+                self.auto_dur = max(1.0, min(2.4, abs(self.auto_ty - self.auto_sy) / 85.0))
             elif kind in ("sit", "hang", "sleep"):
                 self.auto_tx, self.auto_ty = self.auto_sx, self.auto_sy
-                self.auto_dur = random.uniform(2.2, 4.0)
+                self.auto_dur = random.uniform(2.8, 5.0)
             else:
                 self.auto_tx, self.auto_ty = self.auto_sx, self.auto_sy
                 self.auto_dur = 1.2
             return
 
+        self.auto_win_id = None
+        self.auto_win_rect = None
         choices = [k for k in ("fly", "walk", "sit", "hang", "climb", "jump", "flip", "wave", "sleep") if k != self.auto_last_kind]
         kind = random.choice(choices)
         self.auto_last_kind = kind
         self.auto_start = now
         plats = self.detect_platforms()
-        plat = random.choice(plats)
+        # Prefer actual windows over dock when available so he interacts with open apps
+        win_plats = [p for p in plats if p["id"] != "dock"]
+        plat = random.choice(win_plats) if (win_plats and random.random() < 0.75) else random.choice(plats)
 
         if kind == "fly":
             self.auto_pose = "fly"
             self.auto_tx = random.randint(m, max(m + 20, sw - m))
             self.auto_ty = random.randint(m, max(m + 20, sh - m))
             dist = math.hypot(self.auto_tx - self.auto_sx, self.auto_ty - self.auto_sy)
-            self.auto_dur = max(0.8, min(2.2, dist / 260.0))
+            self.auto_dur = max(0.9, min(2.4, dist / 280.0))
         elif kind == "jump":
             self.auto_pose = "jump"
             self.auto_tx = random.randint(plat["x1"], max(plat["x1"] + 20, plat["x2"]))
             self.auto_ty = plat["y"]
             dist = math.hypot(self.auto_tx - self.auto_sx, self.auto_ty - self.auto_sy)
-            self.auto_dur = max(0.65, min(1.3, dist / 300.0))
+            self.auto_dur = max(0.65, min(1.2, dist / 340.0))
+            # Launch with real parabolic gravity velocity (Gnomelets / Celeste)
+            g = 1200.0
+            self.vx = (self.auto_tx - self.auto_sx) / self.auto_dur
+            self.vy = (self.auto_ty - self.auto_sy - 0.5 * g * (self.auto_dur ** 2)) / self.auto_dur
         elif kind == "flip":
             self.auto_pose = "flip"
             self.auto_tx, self.auto_ty = self.auto_sx, self.auto_sy
@@ -372,9 +420,8 @@ class MusePointerOverlay(Gtk.Window):
         elif kind == "wave":
             self.auto_pose = "wave"
             self.auto_tx, self.auto_ty = self.auto_sx, self.auto_sy
-            self.auto_dur = random.uniform(1.4, 2.0)
+            self.auto_dur = random.uniform(1.6, 2.4)
         else:
-            # Smoothly FLY to the platform first, then execute walk/sit/hang/climb/sleep (NEVER teleport!)
             if kind == "climb":
                 tx = plat["x1"] if random.random() < 0.5 else plat["x2"]
                 ty = min(sh - m, plat["y"] + min(150, plat["h"]))
@@ -384,7 +431,7 @@ class MusePointerOverlay(Gtk.Window):
             self.auto_pose = "fly"
             self.auto_tx, self.auto_ty = self.clamp_to_screen(tx, ty)
             dist = math.hypot(self.auto_tx - self.auto_sx, self.auto_ty - self.auto_sy)
-            self.auto_dur = max(0.6, min(2.0, dist / 280.0))
+            self.auto_dur = max(0.65, min(2.0, dist / 300.0))
             self.auto_next_pose = kind
             self.auto_next_plat = plat
 
@@ -450,33 +497,126 @@ class MusePointerOverlay(Gtk.Window):
         if self.ripples:
             keep_running = True
 
+        dt_phys = min(0.05, max(0.004, now - self.phys_last_t))
+        self.phys_last_t = now
+
         if self.is_character_style() and self.get_visible() and self.animations:
             keep_running = True
             if self.auto_active:
-                if now < self.auto_pause_until:
-                    pass
-                else:
-                    p = min(1.0, (now - self.auto_start) / max(0.1, self.auto_dur))
-                    ease = p * p * (3.0 - 2.0 * p)
-                    nx = int(round(self.auto_sx + (self.auto_tx - self.auto_sx) * ease))
-                    arc_y = -math.sin(p * math.pi) * 80.0 if self.auto_pose == "jump" else 0.0
-                    ny = int(round(self.auto_sy + (self.auto_ty - self.auto_sy) * ease + arc_y))
-                    nx, ny = self.clamp_to_screen(nx, ny)
+                # 1. Mouse awareness: react to Andre's physical cursor!
+                if self.gdk_pointer is not None and now - self.last_mouse_poll > 0.06:
+                    self.last_mouse_poll = now
+                    try:
+                        _, ux, uy = self.gdk_pointer.get_position()
+                        sf = self.get_scale_factor() or 1
+                        ux, uy = ux // sf, uy // sf
+                        mdist = math.hypot(ux - self.fx, uy - self.fy)
+                        uspd = math.hypot(ux - self.last_user_mx, uy - self.last_user_my) if self.last_user_mx >= 0 else 0.0
+                        self.last_user_mx, self.last_user_my = ux, uy
+                        if mdist < 190.0 and self.auto_pose in ("sit", "idle", "wave", "sleep"):
+                            self.facing = 1 if ux >= self.fx else -1
+                        if mdist < 58.0 and uspd > 10.0 and now > self.dodge_cooldown_until:
+                            # Playful dodge away from cursor poke!
+                            self.dodge_cooldown_until = now + 1.8
+                            self.auto_pose = "dodge"
+                            self.auto_next_pose = None
+                            self.auto_win_id = None
+                            self.auto_start = now
+                            self.auto_dur = 0.55
+                            ang = math.atan2(self.fy - uy, self.fx - ux) + random.uniform(-0.4, 0.4)
+                            tx, ty = self.clamp_to_screen(int(self.fx + math.cos(ang) * 190), int(self.fy + math.sin(ang) * 140))
+                            self.auto_tx, self.auto_ty = tx, ty
+                            self.vx, self.vy = math.cos(ang) * 480.0, math.sin(ang) * 380.0
+                    except Exception:
+                        pass
+
+                # 2. Window-ride tracking (hermes-chan / Shimeji): stay glued if user drags the window!
+                if self.auto_win_id and self.auto_win_id != "dock" and now - self.auto_last_win_poll > 0.25:
+                    self.auto_last_win_poll = now
+                    cur_r = self._query_window_rect(self.auto_win_id)
+                    if cur_r is None:
+                        # Window closed! Fall with gravity then catch mid-air!
+                        self.auto_win_id = None
+                        self.auto_pose = "fall"
+                        self.auto_start = now
+                        self.auto_dur = 0.55
+                        self.vy = 60.0
+                    elif self.auto_win_rect is not None:
+                        dx_w = cur_r[0] - self.auto_win_rect[0]
+                        dy_w = cur_r[1] - self.auto_win_rect[1]
+                        if dx_w != 0 or dy_w != 0:
+                            self.fx, self.fy = self.clamp_to_screen(int(self.fx + dx_w), int(self.fy + dy_w))
+                            self.auto_tx, self.auto_ty = self.clamp_to_screen(self.auto_tx + dx_w, self.auto_ty + dy_w)
+                        self.auto_win_rect = cur_r
+
+                # 3. Real 60fps 2D Physics step
+                if now >= self.auto_pause_until:
+                    elapsed = now - self.auto_start
+                    if self.auto_pose in ("fly", "dodge"):
+                        # Hooke's law spring-damper flight toward (auto_tx, auto_ty)
+                        k_f = 22.0 if self.auto_pose == "dodge" else 14.0
+                        c_f = 6.2 if self.auto_pose == "dodge" else 5.2
+                        ax = k_f * (self.auto_tx - self.fx) - c_f * self.vx
+                        ay = k_f * (self.auto_ty - self.fy) - c_f * self.vy
+                        self.vx += ax * dt_phys
+                        self.vy += ay * dt_phys
+                        self.fx += self.vx * dt_phys
+                        self.fy += self.vy * dt_phys
+                        if abs(self.vx) > 15.0:
+                            self.facing = 1 if self.vx > 0 else -1
+                            self.tilt_target = max(-0.28, min(0.28, self.vx * 0.00055))
+                            self.last_move_ts = now
+                        if math.hypot(self.auto_tx - self.fx, self.auto_ty - self.fy) < 8.0 or elapsed >= self.auto_dur + 0.5:
+                            self.fx, self.fy = float(self.auto_tx), float(self.auto_ty)
+                            self.vx, self.vy = 0.0, 0.0
+                            if self.auto_next_pose is None:
+                                self.auto_pause_until = now + random.uniform(0.5, 1.4)
+                            self.pick_next_auto_action()
+                    elif self.auto_pose == "jump":
+                        # Real gravity arc (Gnomelets / Celeste)
+                        self.vy += 1200.0 * dt_phys
+                        self.fx += self.vx * dt_phys
+                        self.fy += self.vy * dt_phys
+                        if abs(self.vx) > 10.0:
+                            self.facing = 1 if self.vx > 0 else -1
+                        if elapsed >= self.auto_dur:
+                            self.fx, self.fy = float(self.auto_tx), float(self.auto_ty)
+                            self.vx, self.vy = 0.0, 0.0
+                            self.auto_pause_until = now + random.uniform(0.5, 1.4)
+                            self.pick_next_auto_action()
+                    elif self.auto_pose == "fall":
+                        self.vy += 1500.0 * dt_phys
+                        self.fy += self.vy * dt_phys
+                        if elapsed >= self.auto_dur:
+                            self.vy = -120.0
+                            self.pick_next_auto_action()
+                    elif self.auto_pose in ("walk", "climb"):
+                        p = min(1.0, elapsed / max(0.1, self.auto_dur))
+                        ease = p * p * (3.0 - 2.0 * p)
+                        new_fx = self.auto_sx + (self.auto_tx - self.auto_sx) * ease
+                        new_fy = self.auto_sy + (self.auto_ty - self.auto_sy) * ease
+                        self.vx = (new_fx - self.fx) / dt_phys
+                        self.vy = (new_fy - self.fy) / dt_phys
+                        self.fx, self.fy = new_fx, new_fy
+                        if abs(self.vx) > 5.0:
+                            self.facing = 1 if self.vx > 0 else -1
+                        if p >= 1.0:
+                            self.vx, self.vy = 0.0, 0.0
+                            self.auto_pause_until = now + random.uniform(0.6, 1.6)
+                            self.pick_next_auto_action()
+                    else:
+                        self.vx *= 0.85
+                        self.vy *= 0.85
+                        if elapsed >= self.auto_dur:
+                            self.auto_pause_until = now + random.uniform(0.5, 1.5)
+                            self.pick_next_auto_action()
+
+                    nx, ny = self.clamp_to_screen(int(round(self.fx)), int(round(self.fy)))
+                    self.fx, self.fy = float(nx), float(ny)
                     if nx != self.mx or ny != self.my:
-                        dx = nx - self.mx
-                        if dx < -1:
-                            self.facing = -1
-                        elif dx > 1:
-                            self.facing = 1
                         self.mx, self.my = nx, ny
                         pad, _, _ = self.win_metrics()
                         self.move(nx - pad, ny - pad)
-                        if self.auto_pose == "fly":
-                            self.tilt_target = max(-0.24, min(0.24, dx * 0.02))
-                            self.last_move_ts = now
-                    if p >= 1.0:
-                        self.auto_pause_until = now + random.uniform(0.6, 1.8)
-                        self.pick_next_auto_action()
 
         self.queue_draw()
         if not keep_running:
@@ -591,19 +731,20 @@ class MusePointerOverlay(Gtk.Window):
             elif self.scroll_pulse_start > 0 and now - self.scroll_pulse_start < 0.25:
                 pose = "scroll"
                 pose_p = (now - self.scroll_pulse_start) / 0.25
-            elif self.auto_active and self.auto_pose in ("walk", "sit", "hang", "climb", "jump", "flip", "wave", "sleep", "fly"):
+            elif self.auto_active and self.auto_pose in ("walk", "sit", "hang", "climb", "jump", "flip", "wave", "sleep", "fly", "fall", "dodge"):
                 pose = self.auto_pose
                 pose_p = min(1.0, (now - self.auto_start) / max(0.1, self.auto_dur))
             elif now - self.last_move_ts < 0.15:
                 pose = "fly"
             side_off = 32.0 if now < self.aside_until else 0.0
+            spd_mag = math.hypot(self.vx, self.vy)
             cr.save()
             cr.translate(pad, pad)
             if self.char_pack is not None:
                 self.char_pack.draw(
                     cr, size, now, op, (r, g, b), self.glow_strength,
                     tilt_rad=self.tilt_rad, facing=self.facing, pose=pose, pose_p=pose_p,
-                    scroll_dir=self.scroll_dir, side_offset=side_off,
+                    scroll_dir=self.scroll_dir, side_offset=side_off, speed_mag=spd_mag,
                 )
             else:
                 invincible.draw_invincible(
