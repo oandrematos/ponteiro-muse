@@ -20,12 +20,15 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
+import xcursor  # noqa: E402
+
 CONFIG_DIR = Path.home() / ".config" / "ponteiro-muse"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 PID_FILE = CONFIG_DIR / "overlay.pid"
 SOCK_FILE = CONFIG_DIR / "ponteiro.sock"
 
 DEFAULT_CONFIG = {
+    "style": "codex-black",
     "color": "#3B82F6",
     "alpha": 0.85,
     "size": 34,
@@ -72,31 +75,27 @@ def load_config() -> dict:
 
 def trace_modern_arrow(cr: cairo.Context, size: float):
     """
-    Modern macOS/Codex Bezier arrow with hotspot at (0, 0).
-    Normalized to height=34, scaled by size/34.0.
+    Modern tailless arrow (Codex-like): filled triangle with rounded
+    corners, no tail stem. Hotspot at (0, 0), normalized to height=34,
+    scaled by size/34.0.
     """
     s = size / 34.0
     cr.new_path()
-    # Rounded top-left tip starting slightly below (0, 0)
-    cr.move_to(0.0 * s, 1.8 * s)
-    cr.curve_to(0.0 * s, 0.2 * s, 0.4 * s, -0.2 * s, 1.9 * s, 0.8 * s)
-    # Right diagonal edge down to wing
-    cr.curve_to(9.5 * s, 6.2 * s, 18.0 * s, 12.6 * s, 23.2 * s, 16.8 * s)
-    # Rounded right wing tip -> inward curve to notch
-    cr.curve_to(24.8 * s, 18.1 * s, 24.3 * s, 19.6 * s, 22.1 * s, 19.8 * s)
-    cr.curve_to(18.8 * s, 20.1 * s, 15.6 * s, 20.2 * s, 13.8 * s, 20.5 * s)
-    # Tail stem right side
-    cr.curve_to(15.6 * s, 24.2 * s, 17.2 * s, 27.8 * s, 18.1 * s, 29.8 * s)
-    # Rounded tail bottom
-    cr.curve_to(18.7 * s, 31.1 * s, 18.0 * s, 32.1 * s, 16.6 * s, 32.7 * s)
-    cr.curve_to(15.2 * s, 33.3 * s, 14.1 * s, 32.9 * s, 13.4 * s, 31.5 * s)
-    # Tail stem left side back to inner notch
-    cr.curve_to(12.2 * s, 29.0 * s, 10.6 * s, 25.4 * s, 9.0 * s, 22.2 * s)
-    # Rounded inner notch -> left wing
-    cr.curve_to(7.1 * s, 23.8 * s, 4.4 * s, 26.2 * s, 2.4 * s, 27.9 * s)
-    cr.curve_to(1.0 * s, 29.0 * s, 0.0 * s, 28.4 * s, 0.0 * s, 26.6 * s)
-    # Left vertical edge back up to tip
-    cr.curve_to(0.0 * s, 19.0 * s, 0.0 * s, 9.2 * s, 0.0 * s, 1.8 * s)
+    # Rounded tip at top-left, hotspot (0, 0)
+    cr.move_to(0.0 * s, 3.0 * s)
+    cr.curve_to(0.0 * s, 0.6 * s, 2.2 * s, -0.4 * s, 4.2 * s, 0.9 * s)
+    # Right diagonal edge down to the wing
+    cr.line_to(25.5 * s, 17.5 * s)
+    # Rounded wing tip, curving back inward
+    cr.curve_to(27.6 * s, 19.1 * s, 26.8 * s, 21.6 * s, 24.2 * s, 21.7 * s)
+    cr.line_to(15.0 * s, 22.1 * s)
+    # Inner notch: straight diagonal down-left, no tail stem
+    cr.line_to(7.6 * s, 29.6 * s)
+    # Rounded bottom-left corner
+    cr.curve_to(5.6 * s, 31.6 * s, 2.4 * s, 31.8 * s, 1.2 * s, 29.9 * s)
+    cr.curve_to(0.4 * s, 28.6 * s, 0.0 * s, 27.0 * s, 0.0 * s, 25.0 * s)
+    # Left vertical edge back up to the tip
+    cr.line_to(0.0 * s, 3.0 * s)
     cr.close_path()
 
 
@@ -109,6 +108,9 @@ class MusePointerOverlay(Gtk.Window):
         self.glow_strength = float(self.cfg.get("glow", 0.75))
         self.animations = bool(self.cfg.get("animations", True))
         self.base_size = float(self.cfg.get("size", 34))
+        self.style = str(self.cfg.get("style", "codex-black"))
+        self.custom_cursor = None
+        self.load_style_surface()
 
         self.mx = init_x
         self.my = init_y
@@ -286,6 +288,31 @@ class MusePointerOverlay(Gtk.Window):
             return False
         return True
 
+    def load_style_surface(self):
+        self.custom_cursor = None
+        if self.style in ("codex-black", "codex-white"):
+            return
+        themes = dict(xcursor.list_cursor_themes())
+        cpath = themes.get(self.style)
+        if cpath is None:
+            return
+        parsed = xcursor.load_xcursor_image(cpath)
+        if parsed is None:
+            return
+        surf, w, h, xhot, yhot = parsed
+        data = surf.get_data()
+        min_y, max_y = h, 0
+        for yy in range(h):
+            row_off = yy * w * 4
+            for xx in range(w):
+                if data[row_off + xx * 4 + 3] > 20:
+                    if yy < min_y:
+                        min_y = yy
+                    if yy > max_y:
+                        max_y = yy
+        vis_h = max(16, max_y - min_y + 1) if max_y >= min_y else h
+        self.custom_cursor = (surf, w, h, xhot, yhot, vis_h)
+
     def reload_config(self):
         self.cfg = load_config()
         self.rgb = hex_to_rgb(self.cfg["color"])
@@ -293,6 +320,8 @@ class MusePointerOverlay(Gtk.Window):
         self.glow_strength = float(self.cfg.get("glow", 0.75))
         self.animations = bool(self.cfg.get("animations", True))
         self.base_size = float(self.cfg.get("size", 34))
+        self.style = str(self.cfg.get("style", "codex-black"))
+        self.load_style_surface()
         self.queue_draw()
         return False
 
@@ -357,6 +386,46 @@ class MusePointerOverlay(Gtk.Window):
                 t = (pdt - 0.09) / 0.14
                 scale = 0.92 + 0.08 * (1.0 - (1.0 - t) ** 2)
 
+        if self.custom_cursor is not None:
+            surf, cw, ch, xhot, yhot, vis_h = self.custom_cursor
+            c_scale = size / float(vis_h)
+            gs = max(0.0, min(1.0, self.glow_strength)) * op
+
+            # Drop shadow (0, 4)
+            cr.save()
+            cr.translate(PAD, PAD + 4.0)
+            cr.rotate(self.tilt_rad)
+            cr.scale(scale * c_scale, scale * c_scale)
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.28 * op)
+            cr.mask_surface(surf, -xhot, -yhot)
+            cr.restore()
+
+            # Silhouette-hugging contour glow
+            cr.save()
+            cr.translate(PAD, PAD)
+            cr.rotate(self.tilt_rad)
+            cr.scale(scale, scale)
+            if gs > 0.01:
+                for ring_r, ring_a in [(6.5, 0.04), (4.0, 0.07), (2.0, 0.12)]:
+                    cr.set_source_rgba(r, g, b, ring_a * gs)
+                    for ang_i in range(8):
+                        ang = ang_i * (math.pi / 4.0)
+                        ox = math.cos(ang) * ring_r
+                        oy = math.sin(ang) * ring_r
+                        cr.save()
+                        cr.translate(ox, oy)
+                        cr.scale(c_scale, c_scale)
+                        cr.mask_surface(surf, -xhot, -yhot)
+                        cr.restore()
+
+            cr.scale(c_scale, c_scale)
+            cr.set_source_surface(surf, -xhot, -yhot)
+            pat = cr.get_source()
+            pat.set_filter(cairo.FILTER_BEST)
+            cr.paint_with_alpha(op)
+            cr.restore()
+            return False
+
         # 2. Drop shadow offset (0, 4) with soft multi-pass blur
         cr.save()
         cr.translate(PAD, PAD + 4.0)
@@ -394,16 +463,23 @@ class MusePointerOverlay(Gtk.Window):
                 cr.set_line_width(gw)
                 cr.stroke()
 
-        # 4. Modern white gradient body (#FFFFFF -> #E8EEF7) + crisp dark border
+        # 4. Body: codex-white or codex-black (default)
         trace_modern_arrow(cr, size)
         grad = cairo.LinearGradient(0.0, 0.0, 0.0, size)
-        grad.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.98 * op)
-        grad.add_color_stop_rgba(1.0, 0.91, 0.933, 0.969, 0.98 * op)
-        cr.set_source(grad)
-        cr.fill_preserve()
-
-        cr.set_source_rgba(0.06, 0.09, 0.16, 0.88 * op)
-        cr.set_line_width(1.25)
+        if self.style == "codex-white":
+            grad.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.98 * op)
+            grad.add_color_stop_rgba(1.0, 0.91, 0.933, 0.969, 0.98 * op)
+            cr.set_source(grad)
+            cr.fill_preserve()
+            cr.set_source_rgba(0.06, 0.09, 0.16, 0.88 * op)
+            cr.set_line_width(1.25)
+        else:
+            grad.add_color_stop_rgba(0.0, 0.10, 0.10, 0.12, 0.98 * op)
+            grad.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.98 * op)
+            cr.set_source(grad)
+            cr.fill_preserve()
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.92 * op)
+            cr.set_line_width(1.5)
         cr.stroke()
         cr.restore()
 

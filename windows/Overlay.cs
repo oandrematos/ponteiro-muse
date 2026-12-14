@@ -27,11 +27,17 @@ namespace PonteiroMuse
 
         private int mx = 600;
         private int my = 400;
+        private string styleName = "codex-black";
         private Color glowColor = ColorTranslator.FromHtml("#3B82F6");
         private float glowAlpha = 0.85f;
         private float glowStrength = 0.75f;
-        private float baseSize = 34f;
+        private float baseSize = 26f;
         private bool animations = true;
+
+        private Bitmap customCursorBmp = null;
+        private int customHotX = 0;
+        private int customHotY = 0;
+        private int customVisH = 32;
 
         private TcpListener listener;
         private System.Windows.Forms.Timer idleCheckTimer;
@@ -39,7 +45,7 @@ namespace PonteiroMuse
 
         private DateTime lastActivity = DateTime.UtcNow;
         private float opacity = 1.0f;
-        private string fadeMode = null; // "in" | "out" | null
+        private string fadeMode = null;
         private DateTime fadeStart;
 
         private float tiltDeg = 0f;
@@ -67,6 +73,18 @@ namespace PonteiroMuse
         private static readonly string ConfigFile = Path.Combine(ConfigDir, "config.txt");
         private static readonly string PidFile = Path.Combine(ConfigDir, "overlay.pid");
 
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
+        [DllImport("user32.dll")]
+        private static extern bool GetCursorPos(out POINT lpPoint);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetCursorPos(int X, int Y);
+
+        [DllImport("user32.dll")]
+        private static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);
+
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool UpdateLayeredWindow(
             IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize,
@@ -77,6 +95,18 @@ namespace PonteiroMuse
 
         [DllImport("user32.dll")]
         private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr LoadImage(IntPtr hInst, string lpszName, uint uType, int cxDesired, int cyDesired, uint fuLoad);
+
+        [DllImport("user32.dll")]
+        private static extern bool DestroyIcon(IntPtr hIcon);
+
+        [DllImport("user32.dll")]
+        private static extern bool DrawIconEx(IntPtr hdc, int xLeft, int yTop, IntPtr hIcon, int cxWidth, int cyHeight, int istepIfAniCur, IntPtr hbrFlickerFreeDraw, int diFlags);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetIconInfo(IntPtr hIcon, out ICONINFO piconinfo);
 
         [DllImport("gdi32.dll")]
         private static extern IntPtr CreateCompatibleDC(IntPtr hDC);
@@ -95,6 +125,16 @@ namespace PonteiroMuse
 
         [StructLayout(LayoutKind.Sequential)]
         private struct SIZE { public int cx, cy; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ICONINFO
+        {
+            public bool fIcon;
+            public int xHotspot;
+            public int yHotspot;
+            public IntPtr hbmMask;
+            public IntPtr hbmColor;
+        }
 
         [StructLayout(LayoutKind.Sequential, Pack = 1)]
         private struct BLENDFUNCTION
@@ -169,8 +209,53 @@ namespace PonteiroMuse
         {
             int sh = Screen.PrimaryScreen.Bounds.Height;
             if (sh > 1200)
-                return baseSize * Math.Min(1.65f, Math.Max(1.0f, sh / 2160.0f + 0.55f));
+                return baseSize * Math.Min(1.35f, Math.Max(1.0f, sh / 1440.0f));
             return baseSize;
+        }
+
+        private void LoadCustomCursor()
+        {
+            if (customCursorBmp != null) { customCursorBmp.Dispose(); customCursorBmp = null; }
+            if (styleName == "codex-black" || styleName == "codex-white") return;
+
+            string curPath = Path.Combine(@"C:\Windows\Cursors", styleName);
+            if (!File.Exists(curPath)) return;
+
+            IntPtr hCur = LoadImage(IntPtr.Zero, curPath, 2 /*IMAGE_CURSOR*/, 0, 0, 0x0010 /*LR_LOADFROMFILE*/);
+            if (hCur == IntPtr.Zero) return;
+            try
+            {
+                ICONINFO ii;
+                if (GetIconInfo(hCur, out ii))
+                {
+                    customHotX = ii.xHotspot;
+                    customHotY = ii.yHotspot;
+                    if (ii.hbmMask != IntPtr.Zero) DeleteObject(ii.hbmMask);
+                    if (ii.hbmColor != IntPtr.Zero) DeleteObject(ii.hbmColor);
+                }
+                else { customHotX = 0; customHotY = 0; }
+
+                int sz = 64;
+                var bmp = new Bitmap(sz, sz, PixelFormat.Format32bppArgb);
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.Clear(Color.Transparent);
+                    IntPtr hdc = g.GetHdc();
+                    DrawIconEx(hdc, 0, 0, hCur, sz, sz, 0, IntPtr.Zero, 3 /*DI_NORMAL*/);
+                    g.ReleaseHdc(hdc);
+                }
+
+                int minY = sz, maxY = 0;
+                for (int yy = 0; yy < sz; yy++)
+                    for (int xx = 0; xx < sz; xx++)
+                        if (bmp.GetPixel(xx, yy).A > 20) { if (yy < minY) minY = yy; if (yy > maxY) maxY = yy; }
+                customVisH = (maxY >= minY) ? Math.Max(16, maxY - minY + 1) : 32;
+                // Scale hotspot proportionally if cursor was drawn at 64px from 32px
+                customHotX = (int)Math.Round(customHotX * (sz / 32.0));
+                customHotY = (int)Math.Round(customHotY * (sz / 32.0));
+                customCursorBmp = bmp;
+            }
+            finally { DestroyIcon(hCur); }
         }
 
         private void LoadConfig()
@@ -185,7 +270,8 @@ namespace PonteiroMuse
                         if (parts.Length != 2) continue;
                         string k = parts[0].Trim().ToLowerInvariant();
                         string v = parts[1].Trim();
-                        if (k == "color") glowColor = ColorTranslator.FromHtml(v);
+                        if (k == "style") styleName = v;
+                        else if (k == "color") glowColor = ColorTranslator.FromHtml(v);
                         else if (k == "alpha") float.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out glowAlpha);
                         else if (k == "glow") float.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out glowStrength);
                         else if (k == "size") float.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out baseSize);
@@ -194,6 +280,7 @@ namespace PonteiroMuse
                 }
             }
             catch { }
+            LoadCustomCursor();
         }
 
         private void EnsureAnimLoop()
@@ -249,18 +336,13 @@ namespace PonteiroMuse
                 keep = true;
             }
 
-            if ((now - lastMoveTime).TotalSeconds > 0.08)
-                tiltTarget = 0f;
+            if ((now - lastMoveTime).TotalSeconds > 0.08) tiltTarget = 0f;
             tiltDeg += (tiltTarget - tiltDeg) * 0.28f;
-            if (Math.Abs(tiltDeg) > 0.12f || Math.Abs(tiltTarget) > 0.12f)
-                keep = true;
-            else
-                tiltDeg = 0f;
+            if (Math.Abs(tiltDeg) > 0.12f || Math.Abs(tiltTarget) > 0.12f) keep = true;
+            else tiltDeg = 0f;
 
-            if (pressStart != DateTime.MinValue && (now - pressStart).TotalSeconds < 0.25)
-                keep = true;
-            if (scrollPulseStart != DateTime.MinValue && (now - scrollPulseStart).TotalSeconds < 0.25)
-                keep = true;
+            if (pressStart != DateTime.MinValue && (now - pressStart).TotalSeconds < 0.25) keep = true;
+            if (scrollPulseStart != DateTime.MinValue && (now - scrollPulseStart).TotalSeconds < 0.25) keep = true;
 
             ripples.RemoveAll(rp => (now - rp.Start).TotalSeconds >= rp.Dur);
             if (ripples.Count > 0) keep = true;
@@ -273,17 +355,14 @@ namespace PonteiroMuse
         {
             float s = size / 34.0f;
             var path = new GraphicsPath();
-            path.AddBezier(0.0f * s, 1.8f * s, 0.0f * s, 0.2f * s, 0.4f * s, -0.2f * s, 1.9f * s, 0.8f * s);
-            path.AddBezier(1.9f * s, 0.8f * s, 9.5f * s, 6.2f * s, 18.0f * s, 12.6f * s, 23.2f * s, 16.8f * s);
-            path.AddBezier(23.2f * s, 16.8f * s, 24.8f * s, 18.1f * s, 24.3f * s, 19.6f * s, 22.1f * s, 19.8f * s);
-            path.AddBezier(22.1f * s, 19.8f * s, 18.8f * s, 20.1f * s, 15.6f * s, 20.2f * s, 13.8f * s, 20.5f * s);
-            path.AddBezier(13.8f * s, 20.5f * s, 15.6f * s, 24.2f * s, 17.2f * s, 27.8f * s, 18.1f * s, 29.8f * s);
-            path.AddBezier(18.1f * s, 29.8f * s, 18.7f * s, 31.1f * s, 18.0f * s, 32.1f * s, 16.6f * s, 32.7f * s);
-            path.AddBezier(16.6f * s, 32.7f * s, 15.2f * s, 33.3f * s, 14.1f * s, 32.9f * s, 13.4f * s, 31.5f * s);
-            path.AddBezier(13.4f * s, 31.5f * s, 12.2f * s, 29.0f * s, 10.6f * s, 25.4f * s, 9.0f * s, 22.2f * s);
-            path.AddBezier(9.0f * s, 22.2f * s, 7.1f * s, 23.8f * s, 4.4f * s, 26.2f * s, 2.4f * s, 27.9f * s);
-            path.AddBezier(2.4f * s, 27.9f * s, 1.0f * s, 29.0f * s, 0.0f * s, 28.4f * s, 0.0f * s, 26.6f * s);
-            path.AddBezier(0.0f * s, 26.6f * s, 0.0f * s, 19.0f * s, 0.0f * s, 9.2f * s, 0.0f * s, 1.8f * s);
+            path.AddBezier(0.0f * s, 3.0f * s, 0.0f * s, 0.6f * s, 2.2f * s, -0.4f * s, 4.2f * s, 0.9f * s);
+            path.AddLine(4.2f * s, 0.9f * s, 25.5f * s, 17.5f * s);
+            path.AddBezier(25.5f * s, 17.5f * s, 27.6f * s, 19.1f * s, 26.8f * s, 21.6f * s, 24.2f * s, 21.7f * s);
+            path.AddLine(24.2f * s, 21.7f * s, 15.0f * s, 22.1f * s);
+            path.AddLine(15.0f * s, 22.1f * s, 7.6f * s, 29.6f * s);
+            path.AddBezier(7.6f * s, 29.6f * s, 5.6f * s, 31.6f * s, 2.4f * s, 31.8f * s, 1.2f * s, 29.9f * s);
+            path.AddBezier(1.2f * s, 29.9f * s, 0.4f * s, 28.6f * s, 0.0f * s, 27.0f * s, 0.0f * s, 25.0f * s);
+            path.AddLine(0.0f * s, 25.0f * s, 0.0f * s, 3.0f * s);
             path.CloseFigure();
             return path;
         }
@@ -296,6 +375,7 @@ namespace PonteiroMuse
             using (var g = Graphics.FromImage(bmp))
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                 g.Clear(Color.Transparent);
 
                 if (opacity > 0.01f)
@@ -322,7 +402,6 @@ namespace PonteiroMuse
                         }
                     }
 
-                    // Scroll pulse
                     if (scrollPulseStart != DateTime.MinValue)
                     {
                         double sdt = (now - scrollPulseStart).TotalSeconds;
@@ -348,55 +427,109 @@ namespace PonteiroMuse
                         }
                     }
 
-                    using (var arrowPath = BuildModernArrow(size))
+                    if (customCursorBmp != null)
                     {
-                        // 2. Drop shadow (0, 4)
-                        var stShadow = g.Save();
-                        g.TranslateTransform(PAD, PAD + 4.0f);
-                        g.RotateTransform(tiltDeg);
-                        g.ScaleTransform(scale, scale);
-                        float[] sw = { 7.0f, 4.5f, 2.2f };
-                        float[] sa = { 0.05f, 0.09f, 0.16f };
-                        for (int i = 0; i < 3; i++)
-                        {
-                            int a = Math.Max(0, Math.Min(255, (int)(sa[i] * opacity * 255)));
-                            using (var pen = new Pen(Color.FromArgb(a, 0, 0, 0), sw[i]) { LineJoin = LineJoin.Round })
-                                g.DrawPath(pen, arrowPath);
-                        }
-                        using (var sb = new SolidBrush(Color.FromArgb(Math.Max(0, Math.Min(255, (int)(0.22f * opacity * 255))), 0, 0, 0)))
-                            g.FillPath(sb, arrowPath);
-                        g.Restore(stShadow);
-
-                        // 3. Glow + Arrow body
-                        var stBody = g.Save();
+                        float cScale = size / (float)customVisH;
+                        float gs = Math.Max(0f, Math.Min(1f, glowStrength)) * opacity;
+                        var stC = g.Save();
                         g.TranslateTransform(PAD, PAD);
                         g.RotateTransform(tiltDeg);
                         g.ScaleTransform(scale, scale);
 
-                        float gs = Math.Max(0f, Math.Min(1f, glowStrength)) * opacity;
                         if (gs > 0.01f)
                         {
-                            float[] gw = { 20f, 16f, 12.5f, 9.5f, 6.8f, 4.4f, 2.4f };
-                            float[] ga = { 0.025f, 0.040f, 0.065f, 0.095f, 0.140f, 0.200f, 0.280f };
-                            for (int i = 0; i < gw.Length; i++)
+                            float[] rrs = { 5.5f, 3.2f, 1.6f };
+                            float[] ras = { 0.05f, 0.09f, 0.16f };
+                            for (int ri = 0; ri < 3; ri++)
                             {
-                                int a = Math.Max(0, Math.Min(255, (int)(ga[i] * gs * 255)));
-                                using (var pen = new Pen(Color.FromArgb(a, glowColor), gw[i]) { LineJoin = LineJoin.Round })
-                                    g.DrawPath(pen, arrowPath);
+                                using (var ia = new ImageAttributes())
+                                {
+                                    float[][] cm = {
+                                        new float[] {0, 0, 0, 0, 0},
+                                        new float[] {0, 0, 0, 0, 0},
+                                        new float[] {0, 0, 0, 0, 0},
+                                        new float[] {0, 0, 0, ras[ri] * gs, 0},
+                                        new float[] {glowColor.R/255f, glowColor.G/255f, glowColor.B/255f, 0, 1}
+                                    };
+                                    ia.SetColorMatrix(new ColorMatrix(cm));
+                                    for (int ai = 0; ai < 8; ai++)
+                                    {
+                                        double ang = ai * (Math.PI / 4.0);
+                                        float ox = (float)(Math.Cos(ang) * rrs[ri]);
+                                        float oy = (float)(Math.Sin(ang) * rrs[ri]);
+                                        var dest = new RectangleF(ox - customHotX * cScale, oy - customHotY * cScale, customCursorBmp.Width * cScale, customCursorBmp.Height * cScale);
+                                        g.DrawImage(customCursorBmp, new PointF[] { new PointF(dest.X, dest.Y), new PointF(dest.Right, dest.Y), new PointF(dest.X, dest.Bottom) },
+                                            new RectangleF(0, 0, customCursorBmp.Width, customCursorBmp.Height), GraphicsUnit.Pixel, ia);
+                                    }
+                                }
                             }
                         }
 
-                        int bodyA = Math.Max(0, Math.Min(255, (int)(0.98f * opacity * 255)));
-                        int borderA = Math.Max(0, Math.Min(255, (int)(0.88f * opacity * 255)));
-                        using (var bodyBrush = new LinearGradientBrush(
-                            new PointF(0, 0), new PointF(0, size),
-                            Color.FromArgb(bodyA, 255, 255, 255), Color.FromArgb(bodyA, 232, 238, 247)))
-                        using (var borderPen = new Pen(Color.FromArgb(borderA, 15, 23, 42), 1.25f) { LineJoin = LineJoin.Round })
+                        var destMain = new RectangleF(-customHotX * cScale, -customHotY * cScale, customCursorBmp.Width * cScale, customCursorBmp.Height * cScale);
+                        g.DrawImage(customCursorBmp, destMain);
+                        g.Restore(stC);
+                    }
+                    else
+                    {
+                        using (var arrowPath = BuildModernArrow(size))
                         {
-                            g.FillPath(bodyBrush, arrowPath);
-                            g.DrawPath(borderPen, arrowPath);
+                            var stShadow = g.Save();
+                            g.TranslateTransform(PAD, PAD + 4.0f);
+                            g.RotateTransform(tiltDeg);
+                            g.ScaleTransform(scale, scale);
+                            float[] sw = { 7.0f, 4.5f, 2.2f };
+                            float[] sa = { 0.05f, 0.09f, 0.16f };
+                            for (int i = 0; i < 3; i++)
+                            {
+                                int a = Math.Max(0, Math.Min(255, (int)(sa[i] * opacity * 255)));
+                                using (var pen = new Pen(Color.FromArgb(a, 0, 0, 0), sw[i]) { LineJoin = LineJoin.Round })
+                                    g.DrawPath(pen, arrowPath);
+                            }
+                            using (var sb = new SolidBrush(Color.FromArgb(Math.Max(0, Math.Min(255, (int)(0.22f * opacity * 255))), 0, 0, 0)))
+                                g.FillPath(sb, arrowPath);
+                            g.Restore(stShadow);
+
+                            var stBody = g.Save();
+                            g.TranslateTransform(PAD, PAD);
+                            g.RotateTransform(tiltDeg);
+                            g.ScaleTransform(scale, scale);
+
+                            float gs = Math.Max(0f, Math.Min(1f, glowStrength)) * opacity;
+                            if (gs > 0.01f)
+                            {
+                                float[] gw = { 20f, 16f, 12.5f, 9.5f, 6.8f, 4.4f, 2.4f };
+                                float[] ga = { 0.025f, 0.040f, 0.065f, 0.095f, 0.140f, 0.200f, 0.280f };
+                                for (int i = 0; i < gw.Length; i++)
+                                {
+                                    int a = Math.Max(0, Math.Min(255, (int)(ga[i] * gs * 255)));
+                                    using (var pen = new Pen(Color.FromArgb(a, glowColor), gw[i]) { LineJoin = LineJoin.Round })
+                                        g.DrawPath(pen, arrowPath);
+                                }
+                            }
+
+                            int bodyA = Math.Max(0, Math.Min(255, (int)(0.98f * opacity * 255)));
+                            if (styleName == "codex-white")
+                            {
+                                using (var bodyBrush = new LinearGradientBrush(new PointF(0, 0), new PointF(0, size),
+                                    Color.FromArgb(bodyA, 255, 255, 255), Color.FromArgb(bodyA, 232, 238, 247)))
+                                using (var borderPen = new Pen(Color.FromArgb(Math.Max(0, Math.Min(255, (int)(0.88f * opacity * 255))), 15, 23, 42), 1.25f) { LineJoin = LineJoin.Round })
+                                {
+                                    g.FillPath(bodyBrush, arrowPath);
+                                    g.DrawPath(borderPen, arrowPath);
+                                }
+                            }
+                            else
+                            {
+                                using (var bodyBrush = new LinearGradientBrush(new PointF(0, 0), new PointF(0, size),
+                                    Color.FromArgb(bodyA, 26, 26, 30), Color.FromArgb(bodyA, 0, 0, 0)))
+                                using (var borderPen = new Pen(Color.FromArgb(Math.Max(0, Math.Min(255, (int)(0.92f * opacity * 255))), 255, 255, 255), 1.5f) { LineJoin = LineJoin.Round })
+                                {
+                                    g.FillPath(bodyBrush, arrowPath);
+                                    g.DrawPath(borderPen, arrowPath);
+                                }
+                            }
+                            g.Restore(stBody);
                         }
-                        g.Restore(stBody);
                     }
                 }
 
@@ -410,13 +543,7 @@ namespace PonteiroMuse
                     POINT topPos = new POINT { X = mx - PAD, Y = my - PAD };
                     SIZE winSz = new SIZE { cx = WIN_SIZE, cy = WIN_SIZE };
                     POINT srcPos = new POINT { X = 0, Y = 0 };
-                    BLENDFUNCTION blend = new BLENDFUNCTION
-                    {
-                        BlendOp = 0,
-                        BlendFlags = 0,
-                        SourceConstantAlpha = 255,
-                        AlphaFormat = 1
-                    };
+                    BLENDFUNCTION blend = new BLENDFUNCTION { BlendOp = 0, BlendFlags = 0, SourceConstantAlpha = 255, AlphaFormat = 1 };
                     UpdateLayeredWindow(Handle, screenDc, ref topPos, ref winSz, memDc, ref srcPos, 0, ref blend, 2);
                 }
                 finally
@@ -451,14 +578,11 @@ namespace PonteiroMuse
 
                             if (cmd == "move" && parts.Length >= 3)
                             {
-                                int nx = int.Parse(parts[1]);
-                                int ny = int.Parse(parts[2]);
+                                int nx = int.Parse(parts[1]), ny = int.Parse(parts[2]);
                                 BeginInvoke((Action)(() =>
                                 {
-                                    int dx = nx - mx;
-                                    int dy = ny - my;
-                                    mx = nx;
-                                    my = ny;
+                                    int dx = nx - mx, dy = ny - my;
+                                    mx = nx; my = ny;
                                     WakeUp();
                                     if (animations && (Math.Abs(dx) + Math.Abs(dy) > 1))
                                     {
@@ -486,13 +610,9 @@ namespace PonteiroMuse
                                             ripples.Add(new Ripple { Start = now.AddMilliseconds(110), Dur = 0.35, R0 = 6f, R1 = 28f, Col = glowColor, DoubleRing = false });
                                         }
                                         else if (kind == "right")
-                                        {
                                             ripples.Add(new Ripple { Start = now, Dur = 0.38, R0 = 6f, R1 = 26f, Col = Color.FromArgb(168, 85, 247), DoubleRing = true });
-                                        }
                                         else
-                                        {
                                             ripples.Add(new Ripple { Start = now, Dur = 0.35, R0 = 6f, R1 = 26f, Col = glowColor, DoubleRing = false });
-                                        }
                                         EnsureAnimLoop();
                                     }
                                 }));
@@ -513,36 +633,80 @@ namespace PonteiroMuse
                                 }));
                                 writer.WriteLine("OK");
                             }
-                            else if (cmd == "pos")
+                            else if (cmd == "doclick" && parts.Length >= 4)
                             {
-                                writer.WriteLine(mx + " " + my);
-                            }
-                            else if (cmd == "reload")
-                            {
+                                string btn = parts[1].ToLowerInvariant();
+                                int cx = int.Parse(parts[2]), cy = int.Parse(parts[3]);
                                 BeginInvoke((Action)(() =>
                                 {
-                                    LoadConfig();
-                                    RenderLayered();
+                                    WakeUp();
+                                    POINT orig; GetCursorPos(out orig);
+                                    try
+                                    {
+                                        SetCursorPos(cx, cy);
+                                        Thread.Sleep(25);
+                                        if (btn == "right") { mouse_event(0x0008, 0, 0, 0, UIntPtr.Zero); Thread.Sleep(25); mouse_event(0x0010, 0, 0, 0, UIntPtr.Zero); }
+                                        else if (btn == "middle") { mouse_event(0x0020, 0, 0, 0, UIntPtr.Zero); Thread.Sleep(25); mouse_event(0x0040, 0, 0, 0, UIntPtr.Zero); }
+                                        else { mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero); Thread.Sleep(25); mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero); }
+                                        Thread.Sleep(25);
+                                    }
+                                    finally { SetCursorPos(orig.X, orig.Y); }
                                 }));
                                 writer.WriteLine("OK");
                             }
-                            else if (cmd == "stop")
+                            else if (cmd == "dodblclick" && parts.Length >= 3)
                             {
+                                int cx = int.Parse(parts[1]), cy = int.Parse(parts[2]);
+                                BeginInvoke((Action)(() =>
+                                {
+                                    WakeUp();
+                                    POINT orig; GetCursorPos(out orig);
+                                    try
+                                    {
+                                        SetCursorPos(cx, cy); Thread.Sleep(25);
+                                        mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero); Thread.Sleep(20); mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+                                        Thread.Sleep(60);
+                                        mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero); Thread.Sleep(20); mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+                                        Thread.Sleep(25);
+                                    }
+                                    finally { SetCursorPos(orig.X, orig.Y); }
+                                }));
                                 writer.WriteLine("OK");
-                                BeginInvoke((Action)(() => Close()));
-                                break;
                             }
+                            else if (cmd == "doscroll" && parts.Length >= 5)
+                            {
+                                string dir = parts[1].ToLowerInvariant();
+                                int amt = int.Parse(parts[2]), cx = int.Parse(parts[3]), cy = int.Parse(parts[4]);
+                                BeginInvoke((Action)(() =>
+                                {
+                                    WakeUp();
+                                    POINT orig; GetCursorPos(out orig);
+                                    try
+                                    {
+                                        SetCursorPos(cx, cy); Thread.Sleep(25);
+                                        for (int i = 0; i < amt; i++)
+                                        {
+                                            if (dir == "up") mouse_event(0x0800, 0, 0, 120, UIntPtr.Zero);
+                                            else if (dir == "down") mouse_event(0x0800, 0, 0, -120, UIntPtr.Zero);
+                                            else if (dir == "right") mouse_event(0x01000, 0, 0, 120, UIntPtr.Zero);
+                                            else if (dir == "left") mouse_event(0x01000, 0, 0, -120, UIntPtr.Zero);
+                                            Thread.Sleep(30);
+                                        }
+                                    }
+                                    finally { SetCursorPos(orig.X, orig.Y); }
+                                }));
+                                writer.WriteLine("OK");
+                            }
+                            else if (cmd == "pos") { writer.WriteLine(mx + " " + my); }
+                            else if (cmd == "reload") { BeginInvoke((Action)(() => { LoadConfig(); RenderLayered(); })); writer.WriteLine("OK"); }
+                            else if (cmd == "stop") { writer.WriteLine("OK"); BeginInvoke((Action)(() => Close())); break; }
                             else if (cmd == "shot" && parts.Length >= 7)
                             {
                                 string outPath = Encoding.UTF8.GetString(Convert.FromBase64String(parts[1]));
                                 int rx = int.Parse(parts[2]), ry = int.Parse(parts[3]);
                                 int rw = int.Parse(parts[4]), rh = int.Parse(parts[5]);
                                 string fmt = parts[6].ToLowerInvariant();
-                                if (rw <= 0 || rh <= 0)
-                                {
-                                    rw = Screen.PrimaryScreen.Bounds.Width;
-                                    rh = Screen.PrimaryScreen.Bounds.Height;
-                                }
+                                if (rw <= 0 || rh <= 0) { rw = Screen.PrimaryScreen.Bounds.Width; rh = Screen.PrimaryScreen.Bounds.Height; }
                                 using (var bmp = new Bitmap(rw, rh, PixelFormat.Format32bppArgb))
                                 using (var g = Graphics.FromImage(bmp))
                                 {
@@ -551,10 +715,7 @@ namespace PonteiroMuse
                                 }
                                 writer.WriteLine("OK " + rw + " " + rh);
                             }
-                            else
-                            {
-                                writer.WriteLine("ERR");
-                            }
+                            else { writer.WriteLine("ERR"); }
                         }
                     }
                     catch { break; }
@@ -566,6 +727,7 @@ namespace PonteiroMuse
         [STAThread]
         public static void Main()
         {
+            SetProcessDPIAware();
             Application.EnableVisualStyles();
             Application.Run(new OverlayForm());
         }

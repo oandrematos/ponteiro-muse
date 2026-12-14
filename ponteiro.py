@@ -441,6 +441,28 @@ def cmd_see(args):
         print(out_path)
 
 
+def cmd_config(_args):
+    """Launch the GTK3 configuration GUI."""
+    ensure_display()
+    gui_script = Path(__file__).resolve().parent / "gui.py"
+    subprocess.Popen(
+        [sys.executable, str(gui_script)],
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+        env=os.environ.copy(),
+    )
+
+
+def cmd_style(args):
+    """Set pointer style/theme (codex-black, codex-white, or system Xcursor theme)."""
+    cfg = load_config()
+    cfg["style"] = args.style.strip()
+    save_config(cfg)
+    if get_overlay_pid() is not None:
+        ipc_call({"cmd": "reload"})
+    print(f"Style set to {cfg['style']}.")
+
+
 def cmd_update(args):
     """Silent OTA update from GitHub Releases API (oandrematos/ponteiro-muse)."""
     import io
@@ -548,6 +570,10 @@ def build_parser() -> argparse.ArgumentParser:
     up = sub.add_parser("update", help="Silent OTA update from GitHub")
     up.add_argument("--silent", action="store_true", help="Suppress output")
 
+    sub.add_parser("config", help="Open the configuration GUI")
+    stl = sub.add_parser("style", help="Set pointer style/theme")
+    stl.add_argument("style", help="codex-black, codex-white, or system cursor theme name")
+
     return p
 
 
@@ -575,6 +601,8 @@ def main():
         "capture": cmd_see,
         "screenshot": cmd_see,
         "update": cmd_update,
+        "config": cmd_config,
+        "style": cmd_style,
     }
     dispatch[args.command](args)
 
