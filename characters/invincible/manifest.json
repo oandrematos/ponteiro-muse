@@ -18,6 +18,30 @@
     "stand": [
       0.5,
       0.98
+    ],
+    "walk": [
+      0.52,
+      0.98
     ]
+  },
+  "animations": {
+    "fly": {
+      "frames": [
+        "fly_0.png",
+        "fly_1.png",
+        "fly_2.png",
+        "fly_3.png"
+      ],
+      "fps": 10
+    },
+    "walk": {
+      "frames": [
+        "walk_0.png",
+        "walk_1.png",
+        "walk_2.png",
+        "walk_3.png"
+      ],
+      "fps": 11
+    }
   }
 }
