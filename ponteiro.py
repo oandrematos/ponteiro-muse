@@ -163,6 +163,76 @@ def human_move(tx: int, ty: int, duration: float | None = None):
     set_muse_pos(tx, ty)
 
 
+def x11_send_click(mx: int, my: int, button: int = 1, repeat: int = 1, delay_ms: int = 70):
+    """Send X11 ButtonPress/ButtonRelease directly to the window under (mx, my) without moving the system cursor."""
+    import ctypes
+    ensure_display()
+    x11 = ctypes.CDLL("libX11.so.6")
+
+    class XButtonEvent(ctypes.Structure):
+        _fields_ = [
+            ("type", ctypes.c_int),
+            ("serial", ctypes.c_ulong),
+            ("send_event", ctypes.c_int),
+            ("display", ctypes.c_void_p),
+            ("window", ctypes.c_ulong),
+            ("root", ctypes.c_ulong),
+            ("subwindow", ctypes.c_ulong),
+            ("time", ctypes.c_ulong),
+            ("x", ctypes.c_int),
+            ("y", ctypes.c_int),
+            ("x_root", ctypes.c_int),
+            ("y_root", ctypes.c_int),
+            ("state", ctypes.c_uint),
+            ("button", ctypes.c_uint),
+            ("same_screen", ctypes.c_int),
+        ]
+
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XDefaultRootWindow.restype = ctypes.c_ulong
+    dpy = x11.XOpenDisplay(None)
+    if not dpy:
+        raise RuntimeError("Cannot open X11 display")
+    try:
+        root = x11.XDefaultRootWindow(dpy)
+        cur = root
+        wx, wy = mx, my
+        dx, dy = ctypes.c_int(), ctypes.c_int()
+        child = ctypes.c_ulong()
+        for _ in range(32):
+            x11.XTranslateCoordinates(dpy, cur, cur, wx, wy, ctypes.byref(dx), ctypes.byref(dy), ctypes.byref(child))
+            if not child.value:
+                break
+            next_win = child.value
+            x11.XTranslateCoordinates(dpy, cur, next_win, wx, wy, ctypes.byref(dx), ctypes.byref(dy), ctypes.byref(child))
+            cur = next_win
+            wx, wy = dx.value, dy.value
+
+        for i in range(repeat):
+            for ev_type, mask in ((4, 1 << 2), (5, 1 << 3)):
+                ev = XButtonEvent()
+                ev.type = ev_type
+                ev.send_event = 1
+                ev.display = dpy
+                ev.window = cur
+                ev.root = root
+                ev.subwindow = 0
+                ev.time = 0
+                ev.x = wx
+                ev.y = wy
+                ev.x_root = mx
+                ev.y_root = my
+                ev.state = (1 << (7 + button)) if ev_type == 5 else 0
+                ev.button = button
+                ev.same_screen = 1
+                x11.XSendEvent(dpy, cur, 1, mask, ctypes.byref(ev))
+                x11.XFlush(dpy)
+            if i + 1 < repeat:
+                time.sleep(delay_ms / 1000.0)
+    finally:
+        x11.XCloseDisplay(dpy)
+
+
 def with_system_cursor_preserved(fn):
     """Save user's system cursor, run action at Muse's position, and restore user's cursor."""
     ax, ay = get_system_cursor()
@@ -275,42 +345,28 @@ def maybe_move_at(args):
 def cmd_click(args):
     maybe_move_at(args)
     mx, my = get_muse_pos()
-    btn = {"left": "1", "middle": "2", "right": "3"}[args.button]
-    def do_click():
-        run_xdotool("mousemove", "--sync", str(mx), str(my))
-        time.sleep(0.18)
-        run_xdotool("mousedown", btn)
-        time.sleep(0.09)
-        run_xdotool("mouseup", btn)
-        time.sleep(0.45)
-    with_system_cursor_preserved(do_click)
+    btn = {"left": 1, "middle": 2, "right": 3}[args.button]
+    x11_send_click(mx, my, button=btn)
 
 
 def cmd_dblclick(args):
     maybe_move_at(args)
     mx, my = get_muse_pos()
-    with_system_cursor_preserved(
-        lambda: run_xdotool("mousemove", "--sync", str(mx), str(my), "click", "--repeat", "2", "--delay", "70", "1")
-    )
+    x11_send_click(mx, my, button=1, repeat=2, delay_ms=70)
 
 
 def cmd_rclick(args):
     maybe_move_at(args)
     mx, my = get_muse_pos()
-    with_system_cursor_preserved(lambda: run_xdotool("mousemove", "--sync", str(mx), str(my), "click", "3"))
+    x11_send_click(mx, my, button=3)
 
 
 def cmd_scroll(args):
     mx, my = get_muse_pos()
-    btn = {"up": "4", "down": "5", "left": "6", "right": "7"}[args.direction]
-
-    def do_scroll():
-        run_xdotool("mousemove", "--sync", str(mx), str(my))
-        for _ in range(args.amount):
-            run_xdotool("click", btn)
-            time.sleep(random.uniform(0.025, 0.05))
-
-    with_system_cursor_preserved(do_scroll)
+    btn = {"up": 4, "down": 5, "left": 6, "right": 7}[args.direction]
+    for _ in range(args.amount):
+        x11_send_click(mx, my, button=btn)
+        time.sleep(random.uniform(0.025, 0.05))
 
 
 def cmd_drag(args):
