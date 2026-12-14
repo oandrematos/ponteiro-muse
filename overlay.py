@@ -525,6 +525,9 @@ def start_ipc_server(win: MusePointerOverlay):
                 elif cmd == "reload":
                     GLib.idle_add(win.reload_config)
                     conn.sendall(b'{"ok":true}\n')
+                elif cmd == "hide":
+                    GLib.idle_add(win.hide)
+                    conn.sendall(b'{"ok":true}\n')
                 else:
                     conn.sendall(b'{"error":"unknown cmd"}\n')
             except Exception as e:

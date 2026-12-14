@@ -171,7 +171,41 @@ def check_rate_limit():
     RATE_FILE.write_text(json.dumps(stamps))
 
 
-def get_active_window_title() -> str:
+def get_window_title_at(mx: int | None = None, my: int | None = None) -> str:
+    if mx is not None and my is not None:
+        try:
+            import ctypes
+            ensure_display()
+            x11 = ctypes.CDLL("libX11.so.6")
+            x11.XOpenDisplay.restype = ctypes.c_void_p
+            x11.XDefaultRootWindow.restype = ctypes.c_ulong
+            dpy = x11.XOpenDisplay(None)
+            if dpy:
+                try:
+                    root = x11.XDefaultRootWindow(dpy)
+                    cur, wx, wy = root, mx, my
+                    dx, dy = ctypes.c_int(), ctypes.c_int()
+                    child = ctypes.c_ulong()
+                    chain = [root]
+                    for _ in range(32):
+                        x11.XTranslateCoordinates(dpy, cur, cur, wx, wy, ctypes.byref(dx), ctypes.byref(dy), ctypes.byref(child))
+                        if not child.value:
+                            break
+                        next_win = child.value
+                        chain.append(next_win)
+                        x11.XTranslateCoordinates(dpy, cur, next_win, wx, wy, ctypes.byref(dx), ctypes.byref(dy), ctypes.byref(child))
+                        cur, wx, wy = next_win, dx.value, dy.value
+                    name_ptr = ctypes.c_char_p()
+                    for w in reversed(chain):
+                        if x11.XFetchName(dpy, w, ctypes.byref(name_ptr)) and name_ptr.value:
+                            val = name_ptr.value.decode("utf-8", errors="replace")
+                            x11.XFree(name_ptr)
+                            if val.strip():
+                                return val.strip()
+                finally:
+                    x11.XCloseDisplay(dpy)
+        except Exception:
+            pass
     try:
         res = run_xdotool("getactivewindow", "getwindowname", check=False)
         return res.stdout.strip()
@@ -196,7 +230,7 @@ def enforce_scope(tx: int | None = None, ty: int | None = None, check_window: bo
     if check_window:
         blocked = cfg.get("blocked_titles", DEFAULT_BLOCKED_TITLES)
         if blocked:
-            title = get_active_window_title().lower()
+            title = get_window_title_at(tx, ty).lower()
             for pat in blocked:
                 if pat and str(pat).lower() in title:
                     print(f"scope_denied: blocked window '{title}'", file=sys.stderr)
@@ -512,9 +546,12 @@ def cmd_drag(args):
 
     def do_drag():
         run_xdotool("mousemove", "--sync", str(args.x1), str(args.y1), "mousedown", "1")
-        time.sleep(0.05)
-        human_move(args.x2, args.y2, args.duration)
-        run_xdotool("mousemove", "--sync", str(args.x2), str(args.y2), "mouseup", "1")
+        try:
+            time.sleep(0.05)
+            human_move(args.x2, args.y2, args.duration)
+            run_xdotool("mousemove", "--sync", str(args.x2), str(args.y2))
+        finally:
+            run_xdotool("mouseup", "1")
 
     with_system_cursor_preserved(do_drag)
 
@@ -537,6 +574,10 @@ def cmd_key(args):
 def cmd_lock(_args):
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     LOCK_FILE.write_text(str(time.time()) + "\n")
+    try:
+        ipc_call({"cmd": "hide"})
+    except Exception:
+        pass
     print("Locked (kill-switch active).")
 
 

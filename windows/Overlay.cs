@@ -91,6 +91,12 @@ namespace PonteiroMuse
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
 
+        [DllImport("user32.dll")]
+        private static extern IntPtr WindowFromPoint(POINT Point);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool UpdateLayeredWindow(
             IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize,
@@ -708,11 +714,23 @@ namespace PonteiroMuse
                             else if (cmd == "wininfo")
                             {
                                 var sb = new StringBuilder(512);
-                                IntPtr fw = GetForegroundWindow();
+                                IntPtr fw = IntPtr.Zero;
+                                if (parts.Length >= 3)
+                                {
+                                    int wx, wy;
+                                    if (int.TryParse(parts[1], out wx) && int.TryParse(parts[2], out wy))
+                                    {
+                                        IntPtr ptWin = WindowFromPoint(new POINT { X = wx, Y = wy });
+                                        if (ptWin != IntPtr.Zero) fw = GetAncestor(ptWin, 2 /*GA_ROOT*/);
+                                        if (fw == IntPtr.Zero) fw = ptWin;
+                                    }
+                                }
+                                if (fw == IntPtr.Zero) fw = GetForegroundWindow();
                                 if (fw != IntPtr.Zero) GetWindowText(fw, sb, sb.Capacity);
                                 writer.WriteLine(sb.ToString().Replace("\r", " ").Replace("\n", " "));
                             }
                             else if (cmd == "reload") { BeginInvoke((Action)(() => { LoadConfig(); RenderLayered(); })); writer.WriteLine("OK"); }
+                            else if (cmd == "hide") { BeginInvoke((Action)(() => { Hide(); })); writer.WriteLine("OK"); }
                             else if (cmd == "stop") { writer.WriteLine("OK"); BeginInvoke((Action)(() => Close())); break; }
                             else if (cmd == "shot" && parts.Length >= 7)
                             {

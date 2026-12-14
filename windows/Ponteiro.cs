@@ -353,7 +353,12 @@ namespace PonteiroMuse
             if (checkWindow && !string.IsNullOrEmpty(blockedCsv))
             {
                 string title = "";
-                try { title = Ipc("wininfo").ToLowerInvariant(); } catch { }
+                try
+                {
+                    string q = (tx.HasValue && ty.HasValue) ? string.Format("wininfo {0} {1}", tx.Value, ty.Value) : "wininfo";
+                    title = Ipc(q).ToLowerInvariant();
+                }
+                catch { }
                 foreach (var pat in blockedCsv.Split(','))
                 {
                     string pt = pat.Trim().ToLowerInvariant();
@@ -589,6 +594,7 @@ namespace PonteiroMuse
                 {
                     Directory.CreateDirectory(ConfigDir);
                     File.WriteAllText(LockFile, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString());
+                    try { Ipc("hide"); } catch { }
                     Console.WriteLine("Locked (kill-switch active).");
                 }
                 else if (cmd == "unlock")
@@ -658,15 +664,20 @@ namespace PonteiroMuse
                     int sc1 = EnforceScope(x1, y1, true, readonlyFlag); if (sc1 != 0) return sc1;
                     int sc2 = EnforceScope(x2, y2, false, readonlyFlag); if (sc2 != 0) return sc2;
                     int mv1 = HumanMove(x1, y1); if (mv1 != 0) return mv1;
+                    int mv2 = 0;
                     WithCursorPreserved(() =>
                     {
                         SetCursorPos(x1, y1); Thread.Sleep(25);
                         mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
-                        Thread.Sleep(50);
-                        HumanMove(x2, y2);
-                        SetCursorPos(x2, y2); Thread.Sleep(25);
-                        mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
+                        try
+                        {
+                            Thread.Sleep(50);
+                            mv2 = HumanMove(x2, y2);
+                            if (mv2 == 0) { SetCursorPos(x2, y2); Thread.Sleep(25); }
+                        }
+                        finally { mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero); }
                     });
+                    if (mv2 != 0) return mv2;
                 }
                 else if (cmd == "type" && args.Length >= 2) { int g = EnforceGuardrails(); if (g != 0) return g; int sc = EnforceScope(null, null, true, readonlyFlag); if (sc != 0) return sc; SendKeys.SendWait(args[1]); }
                 else if (cmd == "key" && args.Length >= 2)
@@ -723,8 +734,11 @@ namespace PonteiroMuse
                         bool wasRunning = IsRunning();
                         if (wasRunning) { try { Ipc("stop"); Thread.Sleep(400); } catch { } }
                         wc.DownloadFile(baseDl + "ponteiro-overlay.exe", Path.Combine(exeDir, "ponteiro-overlay.exe"));
-                        wc.DownloadFile(baseDl + "ponteiro.exe", Path.Combine(exeDir, "ponteiro.exe.new"));
+                        string cliNew = Path.Combine(exeDir, "ponteiro.exe.new");
+                        string cliCur = Path.Combine(exeDir, "ponteiro.exe");
+                        wc.DownloadFile(baseDl + "ponteiro.exe", cliNew);
                         File.WriteAllText(verFile, remoteVer + "\n");
+                        Process.Start(new ProcessStartInfo("cmd.exe", string.Format("/c timeout /t 1 /nobreak >nul & move /y \"{0}\" \"{1}\"", cliNew, cliCur)) { CreateNoWindow = true, UseShellExecute = false });
                         if (wasRunning) Process.Start(new ProcessStartInfo("schtasks", "/Run /TN \"PonteiroMuse\"") { CreateNoWindow = true, UseShellExecute = false });
                         if (!silent) Console.WriteLine("Updated " + localVer + " -> " + remoteVer + ".");
                     }

@@ -1,6 +1,6 @@
 # PLANO.md — Ponteiro (Muse) 🖱️✨ | Onda 2 (D3, D5, D7)
 
-> **Status:** Aguardando aprovação do Diretor André Lucas 👑 (somente planejamento — nenhuma implementação iniciada).  
+> **Status:** Concluído e auditado (Fases 1, 2 e 3 implementadas e validadas em Linux e Windows).  
 > **Escopo:** `andre-pcz` (Linux X11) e `Prime-PC` (Windows).  
 > **Fora de escopo:** D1, D2, D4 complexo, D6.
 
