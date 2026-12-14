@@ -25,6 +25,7 @@ from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 import xcursor  # noqa: E402
 import invincible  # noqa: E402
 import characters  # noqa: E402
+import skeleton_rig  # noqa: E402
 
 CONFIG_DIR = Path.home() / ".config" / "ponteiro-muse"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -117,7 +118,9 @@ class MusePointerOverlay(Gtk.Window):
         self.permanent = bool(self.cfg.get("permanent", True))
         self.custom_cursor = None
         self.char_pack = None
+        self.skel_rig = skeleton_rig.InvincibleRig()
         self.facing = 1
+        self.look_angle = 0.0
         self.load_style_surface()
 
         self.auto_active = False
@@ -204,7 +207,7 @@ class MusePointerOverlay(Gtk.Window):
         GLib.timeout_add(1000, self.check_idle)
 
     def is_character_style(self) -> bool:
-        return self.char_pack is not None or self.style == "invincible"
+        return self.char_pack is not None or self.style in ("invincible", "invincible-rig")
 
     def win_metrics(self) -> tuple[int, int, int]:
         if self.is_character_style():
@@ -232,7 +235,8 @@ class MusePointerOverlay(Gtk.Window):
 
     def ensure_anim_loop(self):
         if self.anim_timer_id is None:
-            self.anim_timer_id = GLib.timeout_add(16, self.on_anim_tick)
+            # Native VSync-locked 60Hz GTK3 FrameClock callback!
+            self.anim_timer_id = self.add_tick_callback(lambda _w, _fc: self.on_anim_tick())
 
     def wake_up(self):
         self.last_activity = time.time()
@@ -328,11 +332,12 @@ class MusePointerOverlay(Gtk.Window):
                     continue
                 wid = parts[0]
                 x, y, w, h = int(parts[2]) // sf, int(parts[3]) // sf, int(parts[4]) // sf, int(parts[5]) // sf
-                if w > 180 and h > 120 and m < y < sh - m:
+                if w > 180 and h > 120 and y < sh - m:
                     x1 = max(m, x + 32)
                     x2 = min(sw - m, x + w - 32)
+                    py = max(m, y)
                     if x2 > x1 + 40:
-                        platforms.append({"id": wid, "x1": x1, "y": y, "x2": x2, "h": min(h, sh - y - m)})
+                        platforms.append({"id": wid, "x1": x1, "y": py, "x2": x2, "h": min(h, sh - py - m)})
         except Exception:
             pass
         return platforms
@@ -503,30 +508,34 @@ class MusePointerOverlay(Gtk.Window):
         if self.is_character_style() and self.get_visible() and self.animations:
             keep_running = True
             if self.auto_active:
-                # 1. Mouse awareness: react to Andre's physical cursor!
-                if self.gdk_pointer is not None and now - self.last_mouse_poll > 0.06:
+                # 1. Mouse awareness: react to Andre's physical cursor (Gdk pointer is ALREADY logical coords!)
+                if self.gdk_pointer is not None and now - self.last_mouse_poll > 0.032:
                     self.last_mouse_poll = now
                     try:
                         _, ux, uy = self.gdk_pointer.get_position()
-                        sf = self.get_scale_factor() or 1
-                        ux, uy = ux // sf, uy // sf
                         mdist = math.hypot(ux - self.fx, uy - self.fy)
                         uspd = math.hypot(ux - self.last_user_mx, uy - self.last_user_my) if self.last_user_mx >= 0 else 0.0
                         self.last_user_mx, self.last_user_my = ux, uy
-                        if mdist < 190.0 and self.auto_pose in ("sit", "idle", "wave", "sleep"):
-                            self.facing = 1 if ux >= self.fx else -1
-                        if mdist < 58.0 and uspd > 10.0 and now > self.dodge_cooldown_until:
+                        if mdist < 320.0:
+                            dx_u = (ux - self.fx) * self.facing
+                            dy_u = uy - self.fy
+                            self.look_angle = max(-0.55, min(0.55, math.atan2(dy_u, max(40.0, abs(dx_u)))))
+                            if mdist < 240.0 and self.auto_pose in ("sit", "idle", "wave", "sleep"):
+                                self.facing = 1 if ux >= self.fx else -1
+                        else:
+                            self.look_angle *= 0.90
+                        if mdist < 72.0 and uspd > 6.0 and now > self.dodge_cooldown_until:
                             # Playful dodge away from cursor poke!
-                            self.dodge_cooldown_until = now + 1.8
+                            self.dodge_cooldown_until = now + 1.4
                             self.auto_pose = "dodge"
                             self.auto_next_pose = None
                             self.auto_win_id = None
                             self.auto_start = now
-                            self.auto_dur = 0.55
-                            ang = math.atan2(self.fy - uy, self.fx - ux) + random.uniform(-0.4, 0.4)
-                            tx, ty = self.clamp_to_screen(int(self.fx + math.cos(ang) * 190), int(self.fy + math.sin(ang) * 140))
+                            self.auto_dur = 0.50
+                            ang = math.atan2(self.fy - uy, self.fx - ux) + random.uniform(-0.35, 0.35)
+                            tx, ty = self.clamp_to_screen(int(self.fx + math.cos(ang) * 220), int(self.fy + math.sin(ang) * 160))
                             self.auto_tx, self.auto_ty = tx, ty
-                            self.vx, self.vy = math.cos(ang) * 480.0, math.sin(ang) * 380.0
+                            self.vx, self.vy = math.cos(ang) * 560.0, math.sin(ang) * 440.0
                     except Exception:
                         pass
 
@@ -636,7 +645,7 @@ class MusePointerOverlay(Gtk.Window):
                 return
             except Exception:
                 self.char_pack = None
-        if self.style == "invincible":
+        if self.style in ("invincible", "invincible-rig"):
             return
         themes = dict(xcursor.list_cursor_themes())
         cpath = themes.get(self.style)
@@ -740,7 +749,13 @@ class MusePointerOverlay(Gtk.Window):
             spd_mag = math.hypot(self.vx, self.vy)
             cr.save()
             cr.translate(pad, pad)
-            if self.char_pack is not None:
+            if self.style == "invincible-rig":
+                self.skel_rig.draw(
+                    cr, size, now, op,
+                    tilt_rad=self.tilt_rad, facing=self.facing, pose=pose, pose_p=pose_p,
+                    vx=self.vx, vy=self.vy, look_angle=self.look_angle,
+                )
+            elif self.char_pack is not None:
                 self.char_pack.draw(
                     cr, size, now, op, (r, g, b), self.glow_strength,
                     tilt_rad=self.tilt_rad, facing=self.facing, pose=pose, pose_p=pose_p,

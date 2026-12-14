@@ -61,6 +61,8 @@ class CharacterPack:
 
         # 60fps Particle pool: {kind, x, y, vx, vy, r, start, dur}
         self.particles: list[dict] = []
+        # Pre-scaled surface cache: (id(surf), target_px) -> (scaled_surf, sc)
+        self._scaled_cache: dict[tuple[int, int], tuple[cairo.ImageSurface, float]] = {}
 
         for pose_key in ("fly", "touch", "punch", "stand", "sit", "hang", "climb", "sleep"):
             p = self.folder / f"{pose_key}.png"
@@ -159,6 +161,26 @@ class CharacterPack:
         surf = self.surfaces.get(key) or self.surfaces.get("fly") or next(iter(self.surfaces.values()))
         return surf, None, 0.0, key
 
+    def _get_prescaled(self, surf: cairo.ImageSurface, key: str, size: float) -> tuple[cairo.ImageSurface, float]:
+        target_px = max(32, int(round(size * 2.0)))  # 2x retina crispness, pre-scaled ONCE
+        ck = (id(surf), target_px)
+        cached = self._scaled_cache.get(ck)
+        if cached is not None:
+            return cached
+        sw, sh = surf.get_width(), surf.get_height()
+        ref_dim = max(sw, sh) if key in ("sleep", "fly") else sh
+        sc = target_px / float(max(1.0, ref_dim))
+        nw, nh = max(1, int(round(sw * sc))), max(1, int(round(sh * sc)))
+        out = cairo.ImageSurface(cairo.FORMAT_ARGB32, nw, nh)
+        oc = cairo.Context(out)
+        oc.scale(sc, sc)
+        oc.set_source_surface(surf, 0, 0)
+        oc.get_source().set_filter(cairo.FILTER_BEST)
+        oc.paint()
+        res = (out, 0.5)  # 0.5 logical scale because pre-scaled at 2x
+        self._scaled_cache[ck] = res
+        return res
+
     def _paint_sprite(
         self,
         cr: cairo.Context,
@@ -174,18 +196,17 @@ class CharacterPack:
     ):
         if alpha <= 0.01:
             return
-        sw, sh = surf.get_width(), surf.get_height()
-        ref_dim = max(sw * 0.85, sh) if key == "fly" else sh
-        sc = size / float(max(1.0, ref_dim))
+        psurf, psc = self._get_prescaled(surf, key, size)
+        pw, ph = psurf.get_width(), psurf.get_height()
         hx_n, hy_n = self.hotspots.get(key, [0.5, 0.5])
-        hx, hy = sw * float(hx_n), sh * float(hy_n)
+        hx, hy = pw * float(hx_n), ph * float(hy_n)
 
         cr.save()
         cr.translate(ox, oy)
         cr.rotate(rot)
-        cr.scale(scale_x * sc, scale_y * sc)
-        cr.set_source_surface(surf, -hx, -hy)
-        cr.get_source().set_filter(cairo.FILTER_BEST)
+        cr.scale(scale_x * psc, scale_y * psc)
+        cr.set_source_surface(psurf, -hx, -hy)
+        cr.get_source().set_filter(cairo.FILTER_FAST)
         cr.paint_with_alpha(alpha)
         cr.restore()
 
