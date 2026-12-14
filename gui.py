@@ -18,6 +18,7 @@ from gi.repository import Gdk, Gtk  # noqa: E402
 
 import overlay  # noqa: E402
 import xcursor  # noqa: E402
+import invincible  # noqa: E402
 
 CONFIG_FILE = overlay.CONFIG_FILE
 SOCK_FILE = overlay.SOCK_FILE
@@ -62,9 +63,10 @@ class ConfigWindow(Gtk.Window):
         # 1. Style / Theme
         grid.attach(Gtk.Label(label="Estilo / Tema:", xalign=0), 0, 0, 1, 1)
         self.style_combo = Gtk.ComboBoxText()
-        self.style_ids = ["codex-black", "codex-white"]
+        self.style_ids = ["codex-black", "codex-white", "invincible"]
         self.style_combo.append("codex-black", "Codex Preto (Padrão)")
         self.style_combo.append("codex-white", "Branco Moderno")
+        self.style_combo.append("invincible", "Invincible (Herói Voador)")
         for name, _ in self.themes:
             self.style_ids.append(name)
             self.style_combo.append(name, f"Sistema: {name}")
@@ -77,7 +79,7 @@ class ConfigWindow(Gtk.Window):
 
         # 2. Size slider
         grid.attach(Gtk.Label(label="Tamanho (px):", xalign=0), 0, 1, 1, 1)
-        self.size_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 18, 72, 1)
+        self.size_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 18, 128, 1)
         self.size_scale.set_value(float(self.cfg.get("size", 34)))
         self.size_scale.set_hexpand(True)
         self.size_scale.connect("value-changed", self.on_changed)
@@ -113,6 +115,14 @@ class ConfigWindow(Gtk.Window):
         self.anim_switch.connect("notify::active", self.on_changed)
         grid.attach(self.anim_switch, 1, 5, 1, 1)
 
+        # 7. Permanent mode switch (Invincible)
+        grid.attach(Gtk.Label(label="Modo Permanente (Invincible):", xalign=0), 0, 6, 1, 1)
+        self.perm_switch = Gtk.Switch()
+        self.perm_switch.set_active(bool(self.cfg.get("permanent", True)))
+        self.perm_switch.set_halign(Gtk.Align.START)
+        self.perm_switch.connect("notify::active", self.on_changed)
+        grid.attach(self.perm_switch, 1, 6, 1, 1)
+
         self._loading = False
 
     def on_changed(self, *_args):
@@ -126,6 +136,7 @@ class ConfigWindow(Gtk.Window):
         self.cfg["glow"] = round(self.glow_scale.get_value(), 2)
         self.cfg["alpha"] = round(self.alpha_scale.get_value(), 2)
         self.cfg["animations"] = bool(self.anim_switch.get_active())
+        self.cfg["permanent"] = bool(self.perm_switch.get_active())
 
         overlay.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         CONFIG_FILE.write_text(json.dumps(self.cfg, indent=2) + "\n")
@@ -144,6 +155,14 @@ class ConfigWindow(Gtk.Window):
         r, g, b = overlay.hex_to_rgb(self.cfg.get("color", "#3B82F6"))
         gs = float(self.cfg.get("glow", 0.75))
         style = self.cfg.get("style", "codex-black")
+
+        if style == "invincible":
+            cr.save()
+            cr.translate(alloc.width / 2.0 + 18.0, alloc.height / 2.0 + 18.0)
+            ch_sz = max(64.0, min(128.0, size * 2.2 if size < 55 else size))
+            invincible.draw_invincible(cr, ch_sz, 0.0, 1.0, (r, g, b), gs, pose="idle")
+            cr.restore()
+            return False
 
         if style not in ("codex-black", "codex-white"):
             cpath = dict(self.themes).get(style)

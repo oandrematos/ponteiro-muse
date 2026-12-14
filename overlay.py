@@ -7,8 +7,10 @@ Smooth Bezier arrow, soft blue contour glow, drop shadow, tilt/settle, click rip
 import json
 import math
 import os
+import random
 import signal
 import socket
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -21,6 +23,7 @@ gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
 import xcursor  # noqa: E402
+import invincible  # noqa: E402
 
 CONFIG_DIR = Path.home() / ".config" / "ponteiro-muse"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -34,6 +37,7 @@ DEFAULT_CONFIG = {
     "size": 34,
     "glow": 0.75,
     "animations": True,
+    "permanent": True,
     "trail": False,
 }
 
@@ -109,8 +113,20 @@ class MusePointerOverlay(Gtk.Window):
         self.animations = bool(self.cfg.get("animations", True))
         self.base_size = float(self.cfg.get("size", 34))
         self.style = str(self.cfg.get("style", "codex-black"))
+        self.permanent = bool(self.cfg.get("permanent", True))
         self.custom_cursor = None
         self.load_style_surface()
+
+        self.auto_active = False
+        self.auto_pose = None
+        self.auto_last_kind = ""
+        self.auto_start = 0.0
+        self.auto_dur = 1.0
+        self.auto_sx = init_x
+        self.auto_sy = init_y
+        self.auto_tx = init_x
+        self.auto_ty = init_y
+        self.auto_pause_until = 0.0
 
         self.mx = init_x
         self.my = init_y
@@ -127,11 +143,14 @@ class MusePointerOverlay(Gtk.Window):
         # Active click ripples: list of dicts {start, duration, r0, r1, color, double_ring}
         self.ripples = []
         self.press_start = 0.0
+        self.press_kind = "left"
         self.scroll_pulse_start = 0.0
         self.scroll_dir = 1
+        self.aside_until = 0.0
 
         self.anim_timer_id = None
 
+        pad, ww, wh = self.win_metrics()
         self.set_app_paintable(True)
         self.set_decorated(False)
         self.set_resizable(False)
@@ -140,9 +159,9 @@ class MusePointerOverlay(Gtk.Window):
         self.set_skip_pager_hint(True)
         self.set_accept_focus(False)
         self.set_can_focus(False)
-        self.set_size_request(WIN_W, WIN_H)
-        self.set_default_size(WIN_W, WIN_H)
-        self.resize(WIN_W, WIN_H)
+        self.set_size_request(ww, wh)
+        self.set_default_size(ww, wh)
+        self.resize(ww, wh)
 
         screen = self.get_screen()
         visual = screen.get_rgba_visual()
@@ -156,12 +175,19 @@ class MusePointerOverlay(Gtk.Window):
         self.connect("draw", self.on_draw)
         self.connect("realize", self.on_realize)
         self.connect("map-event", lambda *_: self.on_realize(self))
-        self.move(self.mx - PAD, self.my - PAD)
+        self.move(self.mx - pad, self.my - pad)
 
         # Idle auto-hide check every 1s (0% CPU overhead)
         GLib.timeout_add(1000, self.check_idle)
 
+    def win_metrics(self) -> tuple[int, int, int]:
+        if self.style == "invincible":
+            return 150, 300, 300
+        return PAD, WIN_W, WIN_H
+
     def effective_size(self) -> float:
+        if self.style == "invincible":
+            return max(72.0, min(140.0, self.base_size * 3.1 if self.base_size < 55 else self.base_size))
         scale_factor = self.get_scale_factor() or 1
         if scale_factor >= 2:
             return self.base_size
@@ -183,12 +209,16 @@ class MusePointerOverlay(Gtk.Window):
 
     def wake_up(self):
         self.last_activity = time.time()
+        self.auto_active = False
+        self.auto_pose = None
+        pad, ww, wh = self.win_metrics()
         if not self.get_visible():
             self.opacity = 0.0 if self.animations else 1.0
-            self.resize(WIN_W, WIN_H)
+            self.set_size_request(ww, wh)
+            self.resize(ww, wh)
             self.show_all()
-            self.move(self.mx - PAD, self.my - PAD)
-            if self.animations:
+            self.move(self.mx - pad, self.my - pad)
+            if self.animations or self.style == "invincible":
                 self.fade_mode = "in"
                 self.fade_start = time.time()
                 self.ensure_anim_loop()
@@ -203,11 +233,11 @@ class MusePointerOverlay(Gtk.Window):
         self.mx = x
         self.my = y
         self.wake_up()
-        self.move(x - PAD, y - PAD)
+        pad, _, _ = self.win_metrics()
+        self.move(x - pad, y - pad)
 
         if self.animations and (abs(dx) + abs(dy) > 1):
-            # Subtle tilt in horizontal movement direction (max 8 degrees)
-            max_tilt = math.radians(8.0)
+            max_tilt = math.radians(16.0 if self.style == "invincible" else 8.0)
             self.tilt_target = max(-max_tilt, min(max_tilt, dx * 0.0045))
             self.last_move_ts = time.time()
             self.ensure_anim_loop()
@@ -219,6 +249,7 @@ class MusePointerOverlay(Gtk.Window):
             return False
         now = time.time()
         self.press_start = now
+        self.press_kind = kind
         if kind == "double":
             self.ripples.append({"start": now, "dur": 0.35, "r0": 6.0, "r1": 26.0, "rgb": self.rgb, "double": False})
             self.ripples.append({"start": now + 0.11, "dur": 0.35, "r0": 6.0, "r1": 28.0, "rgb": self.rgb, "double": False})
@@ -238,8 +269,72 @@ class MusePointerOverlay(Gtk.Window):
         self.ensure_anim_loop()
         return False
 
+    def detect_platforms(self) -> list[tuple[int, int, int]]:
+        """Return list of (x1, y, x2) horizontal platform edges from visible X11 windows & screen."""
+        platforms = []
+        scr = self.get_screen()
+        sw, sh = scr.get_width(), scr.get_height()
+        platforms.append((80, sh - 48, sw - 80))
+        try:
+            out = subprocess.check_output(["wmctrl", "-lG"], stderr=subprocess.DEVNULL, text=True, timeout=0.4)
+            for line in out.splitlines():
+                parts = line.split(None, 7)
+                if len(parts) < 7:
+                    continue
+                x, y, w, h = int(parts[2]), int(parts[3]), int(parts[4]), int(parts[5])
+                if w > 120 and h > 80 and 40 < y < sh - 80:
+                    sf = self.get_scale_factor() or 1
+                    px, py, pw = x // sf, y // sf, w // sf
+                    if 0 <= px < sw and 40 < py < sh - 60:
+                        platforms.append((max(60, px + 24), py, min(sw - 60, px + pw - 24)))
+        except Exception:
+            pass
+        return platforms
+
+    def pick_next_auto_action(self):
+        now = time.time()
+        scr = self.get_screen()
+        sw, sh = scr.get_width(), scr.get_height()
+        choices = [k for k in ("fly", "walk", "sit", "hang", "flip", "wave") if k != self.auto_last_kind]
+        kind = random.choice(choices)
+        self.auto_last_kind = kind
+        self.auto_pose = kind
+        self.auto_start = now
+        self.auto_sx, self.auto_sy = self.mx, self.my
+        plats = self.detect_platforms()
+        plat = random.choice(plats)
+
+        if kind == "fly":
+            self.auto_tx = random.randint(120, max(160, sw - 120))
+            self.auto_ty = random.randint(100, max(140, sh - 120))
+            self.auto_dur = random.uniform(0.9, 1.8)
+        elif kind == "walk":
+            x1, py, x2 = plat
+            self.auto_tx = random.randint(x1, max(x1 + 20, x2))
+            self.auto_ty = py
+            self.auto_dur = random.uniform(1.2, 2.4)
+        elif kind in ("sit", "hang"):
+            x1, py, x2 = plat
+            self.auto_tx = random.randint(x1, max(x1 + 20, x2))
+            self.auto_ty = py
+            self.auto_dur = random.uniform(2.0, 3.8)
+        elif kind == "flip":
+            self.auto_tx, self.auto_ty = self.mx, self.my
+            self.auto_dur = 0.75
+        else:
+            self.auto_tx, self.auto_ty = self.mx, self.my
+            self.auto_dur = random.uniform(1.4, 2.2)
+
     def check_idle(self):
-        if time.time() - self.last_activity > 15.0 and self.get_visible() and self.fade_mode != "out":
+        idle_sec = time.time() - self.last_activity
+        if self.style == "invincible" and self.permanent:
+            if idle_sec > 4.0 and not self.auto_active and self.get_visible():
+                self.auto_active = True
+                self.auto_pause_until = 0.0
+                self.pick_next_auto_action()
+                self.ensure_anim_loop()
+            return True
+        if idle_sec > 15.0 and self.get_visible() and self.fade_mode != "out":
             if self.animations:
                 self.fade_mode = "out"
                 self.fade_start = time.time()
@@ -292,6 +387,28 @@ class MusePointerOverlay(Gtk.Window):
         if self.ripples:
             keep_running = True
 
+        if self.style == "invincible" and self.get_visible() and self.animations:
+            keep_running = True
+            if self.auto_active:
+                if now < self.auto_pause_until:
+                    pass
+                else:
+                    p = min(1.0, (now - self.auto_start) / max(0.1, self.auto_dur))
+                    ease = p * p * (3.0 - 2.0 * p)
+                    nx = int(round(self.auto_sx + (self.auto_tx - self.auto_sx) * ease))
+                    ny = int(round(self.auto_sy + (self.auto_ty - self.auto_sy) * ease))
+                    if nx != self.mx or ny != self.my:
+                        dx = nx - self.mx
+                        self.mx, self.my = nx, ny
+                        pad, _, _ = self.win_metrics()
+                        self.move(nx - pad, ny - pad)
+                        if self.auto_pose == "fly":
+                            self.tilt_target = max(-0.28, min(0.28, dx * 0.02))
+                            self.last_move_ts = now
+                    if p >= 1.0:
+                        self.auto_pause_until = now + random.uniform(0.6, 1.8)
+                        self.pick_next_auto_action()
+
         self.queue_draw()
         if not keep_running:
             self.anim_timer_id = None
@@ -331,7 +448,16 @@ class MusePointerOverlay(Gtk.Window):
         self.animations = bool(self.cfg.get("animations", True))
         self.base_size = float(self.cfg.get("size", 34))
         self.style = str(self.cfg.get("style", "codex-black"))
+        self.permanent = bool(self.cfg.get("permanent", True))
         self.load_style_surface()
+        pad, ww, wh = self.win_metrics()
+        self.set_size_request(ww, wh)
+        self.resize(ww, wh)
+        if self.get_window() is not None:
+            self.get_window().resize(ww, wh)
+        self.move(self.mx - pad, self.my - pad)
+        if self.style == "invincible" and self.get_visible() and self.animations:
+            self.ensure_anim_loop()
         self.queue_draw()
         return False
 
@@ -350,8 +476,9 @@ class MusePointerOverlay(Gtk.Window):
         size = self.effective_size()
         r, g, b = self.rgb
         op = self.opacity
+        pad, _, _ = self.win_metrics()
 
-        # 1. Click ripples around hotspot (PAD, PAD)
+        # 1. Click ripples around hotspot (pad, pad)
         for rp in self.ripples:
             dt = now - rp["start"]
             if dt < 0 or dt >= rp["dur"]:
@@ -362,16 +489,44 @@ class MusePointerOverlay(Gtk.Window):
             ra = 0.52 * (1.0 - p) * op
             rr, rg, rb = rp["rgb"]
             cr.new_path()
-            cr.arc(PAD, PAD, rad, 0, 2 * math.pi)
+            cr.arc(pad, pad, rad, 0, 2 * math.pi)
             cr.set_source_rgba(rr, rg, rb, ra)
             cr.set_line_width(2.2 * (1.0 - 0.5 * p))
             cr.stroke()
             if rp.get("double") and rad > 9.0:
                 cr.new_path()
-                cr.arc(PAD, PAD, rad * 0.65, 0, 2 * math.pi)
+                cr.arc(pad, pad, rad * 0.65, 0, 2 * math.pi)
                 cr.set_source_rgba(rr, rg, rb, ra * 0.8)
                 cr.set_line_width(1.6)
                 cr.stroke()
+
+        if self.style == "invincible":
+            pose = "idle"
+            pose_p = 0.0
+            if self.press_start > 0:
+                pdt = now - self.press_start
+                dur = 0.32 if self.press_kind in ("right", "double") else 0.26
+                if pdt < dur:
+                    pose = "punch" if self.press_kind in ("right", "double") else "touch"
+                    pose_p = pdt / dur
+            elif self.scroll_pulse_start > 0 and now - self.scroll_pulse_start < 0.25:
+                pose = "scroll"
+                pose_p = (now - self.scroll_pulse_start) / 0.25
+            elif self.auto_active and self.auto_pose in ("walk", "sit", "hang", "flip", "wave", "fly"):
+                pose = self.auto_pose
+                pose_p = min(1.0, (now - self.auto_start) / max(0.1, self.auto_dur))
+            elif now - self.last_move_ts < 0.15:
+                pose = "fly"
+            side_off = 28.0 if now < self.aside_until else 0.0
+            cr.save()
+            cr.translate(pad, pad)
+            invincible.draw_invincible(
+                cr, size, now, op, (r, g, b), self.glow_strength,
+                tilt_rad=self.tilt_rad, pose=pose, pose_p=pose_p,
+                scroll_dir=self.scroll_dir, side_offset=side_off,
+            )
+            cr.restore()
+            return True
 
         # Scroll pulse
         if self.scroll_pulse_start > 0:
@@ -536,6 +691,10 @@ def start_ipc_server(win: MusePointerOverlay):
                     conn.sendall(b'{"ok":true}\n')
                 elif cmd == "hide":
                     GLib.idle_add(win.hide)
+                    conn.sendall(b'{"ok":true}\n')
+                elif cmd == "aside":
+                    win.aside_until = time.time() + 0.85
+                    GLib.idle_add(win.ensure_anim_loop)
                     conn.sendall(b'{"ok":true}\n')
                 else:
                     conn.sendall(b'{"error":"unknown cmd"}\n')

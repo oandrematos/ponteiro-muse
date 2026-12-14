@@ -559,6 +559,10 @@ def cmd_drag(args):
 def cmd_type(args):
     enforce_guardrails()
     enforce_scope(check_window=True, readonly_flag=args.readonly)
+    try:
+        ipc_call({"cmd": "aside"})
+    except Exception:
+        pass
     run_xdotool("type", "--delay", str(args.delay), "--", args.text)
 
 
@@ -568,6 +572,10 @@ def cmd_key(args):
     if args.combo.strip().lower() in SENSITIVE_KEYS and not args.confirm:
         print(f"guardrail_blocked: sensitive key '{args.combo}' requires --confirm", file=sys.stderr)
         sys.exit(4)
+    try:
+        ipc_call({"cmd": "aside"})
+    except Exception:
+        pass
     run_xdotool("key", args.combo)
 
 
