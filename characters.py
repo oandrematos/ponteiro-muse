@@ -64,7 +64,7 @@ class CharacterPack:
         # Pre-scaled surface cache: (id(surf), target_px) -> (scaled_surf, sc)
         self._scaled_cache: dict[tuple[int, int], tuple[cairo.ImageSurface, float]] = {}
 
-        for pose_key in ("fly", "touch", "punch", "stand", "sit", "hang", "climb", "sleep"):
+        for pose_key in ("fly", "touch", "punch", "stand", "sit", "hang", "climb", "sleep", "land", "jump", "wave", "hero_pose", "dash", "dodge"):
             p = self.folder / f"{pose_key}.png"
             if p.is_file():
                 self.surfaces[pose_key] = cairo.ImageSurface.create_from_png(str(p))
@@ -141,19 +141,23 @@ class CharacterPack:
 
     def _pick_frames(self, pose: str, t_now: float) -> tuple[cairo.ImageSurface, cairo.ImageSurface | None, float, str]:
         """Return (surf_a, surf_b_or_None, frac, hotspot_key) for silky 60fps intra-cycle blending."""
-        if pose in ("touch", "punch", "sit", "hang", "climb", "sleep") and pose in self.surfaces:
+        if pose == "climb" and "climb" in self.animations:
+            frames, fps = self.animations["climb"]
+            i0 = int(t_now * fps) % len(frames)
+            return frames[i0], None, 0.0, "climb"
+        if pose in ("touch", "punch", "sit", "hang", "climb", "sleep", "land", "jump", "wave", "hero_pose", "dash", "dodge") and pose in self.surfaces:
             return self.surfaces[pose], None, 0.0, pose
         if pose == "walk" and "walk" in self.animations:
             frames, fps = self.animations["walk"]
             i0 = int(t_now * fps) % len(frames)
             return frames[i0], None, 0.0, "walk"
-        if pose == "idle" and "idle" in self.animations:
+        if pose in ("idle", "hero_pose", "wave") and "idle" in self.animations:
             frames, fps = self.animations["idle"]
             i0 = int(t_now * fps) % len(frames)
             return frames[i0], None, 0.0, "idle"
-        if pose in ("fly", "idle", "jump", "flip", "fall", "dodge") and "fly" in self.animations:
+        if pose in ("fly", "idle", "jump", "flip", "fall", "dodge", "dash") and "fly" in self.animations:
             frames, fps = self.animations["fly"]
-            speed = fps * (1.25 if pose in ("fly", "jump", "dodge") else 0.78)
+            speed = fps * (1.35 if pose in ("fly", "dash", "jump", "dodge") else 0.78)
             i0 = int(t_now * speed) % len(frames)
             return frames[i0], None, 0.0, "fly"
 
@@ -168,7 +172,7 @@ class CharacterPack:
         if cached is not None:
             return cached
         sw, sh = surf.get_width(), surf.get_height()
-        ref_dim = max(sw, sh) if key in ("sleep", "fly") else sh
+        ref_dim = max(sw, sh) if key in ("sleep", "fly", "dash") else sh
         sc = target_px / float(max(1.0, ref_dim))
         nw, nh = max(1, int(round(sw * sc))), max(1, int(round(sh * sc)))
         out = cairo.ImageSurface(cairo.FORMAT_ARGB32, nw, nh)
@@ -235,11 +239,11 @@ class CharacterPack:
             self._blend_start = t_now
             self._last_pose = pose
             # State-driven Celeste squash/stretch impulses
-            if pose in ("walk", "sit", "sleep"):
-                self.trigger_squash(1.20, 0.82)
-                self.spawn_dust(t_now, count=6, y_off=0.0)
-            elif pose in ("jump", "dodge"):
-                self.trigger_squash(0.84, 1.20)
+            if pose in ("land", "walk", "sit", "sleep"):
+                self.trigger_squash(1.24 if pose == "land" else 1.18, 0.78 if pose == "land" else 0.84)
+                self.spawn_dust(t_now, count=8 if pose == "land" else 5, y_off=0.0)
+            elif pose in ("jump", "dodge", "dash"):
+                self.trigger_squash(0.82, 1.22)
                 self.spawn_sonic_ring(t_now, facing)
             elif pose == "punch":
                 self.trigger_squash(1.18, 0.86)
@@ -248,36 +252,39 @@ class CharacterPack:
 
         # Continuous 60fps living motion (breathing, hover, sway, speed-stretch)
         breath = math.sin(t_now * 4.0) * 0.022
-        bob = math.sin(t_now * 3.4) * 4.5 if pose in ("idle", "fly", "wave") else 0.0
-        sway_rot = math.sin(t_now * 2.6) * 0.05 if pose in ("idle", "hang", "wave") else 0.0
-        walk_bob = abs(math.sin(t_now * 11.0)) * -5.0 if pose == "walk" else 0.0
-        walk_tilt = math.sin(t_now * 11.0) * 0.055 if pose == "walk" else 0.0
-        climb_bob = math.sin(t_now * 9.0) * 3.5 if pose == "climb" else 0.0
+        bob = math.sin(t_now * 3.4) * 4.5 if pose in ("idle", "fly", "wave", "hero_pose") else 0.0
+        sway_rot = math.sin(t_now * 2.6) * 0.045 if pose in ("idle", "hang", "wave", "hero_pose") else 0.0
+        walk_bob = abs(math.sin(t_now * 10.0)) * -4.5 if pose == "walk" else 0.0
+        walk_tilt = math.sin(t_now * 10.0) * 0.045 if pose == "walk" else 0.0
+        climb_bob = math.sin(t_now * 8.0) * 3.0 if pose == "climb" else 0.0
         extra_rot = (pose_p * 2.0 * math.pi) if pose == "flip" else 0.0
 
         # Velocity-based speed stretch (Celeste principle: keep volume constant)
-        spd_stretch = min(0.14, speed_mag / 3200.0)
+        spd_stretch = min(0.16, speed_mag / 3000.0)
         scale_x = float(facing) * self.sx * (1.0 + spd_stretch - breath * 0.5)
         scale_y = self.sy * (1.0 - spd_stretch * 0.6 + breath)
 
-        ox = side_offset if pose in ("idle", "fly") else 0.0
+        ox = side_offset if pose in ("idle", "fly", "hero_pose") else 0.0
         oy = bob + walk_bob + climb_bob + (scroll_dir * 7.0 * math.sin(pose_p * math.pi) if pose == "scroll" else 0.0)
         if pose == "hang" and "hang" not in self.surfaces:
             oy += size * 0.55
 
         rot = tilt_rad + walk_tilt + sway_rot + extra_rot
 
-        # Subtle neutral white wind streaks during fast flight/jump/dodge
-        if pose in ("fly", "jump", "dodge", "fall") and speed_mag > 120.0 and op > 0.2:
+        # Subtle neutral white wind streaks + anime speed afterimages during high-speed dash/dodge/fly
+        if pose in ("fly", "dash", "jump", "dodge", "fall") and speed_mag > 120.0 and op > 0.2:
+            if pose in ("dash", "dodge") and speed_mag > 260.0:
+                for gi, (goff, ga) in enumerate([(18.0, 0.22), (34.0, 0.11)]):
+                    self._paint_sprite(cr, surf_a, key, size, ox - facing * goff, oy, rot, scale_x, scale_y, op * ga)
             cr.save()
             for i in range(4):
-                wp = (t_now * 4.2 + i * 0.26) % 1.0
-                wx = (-facing) * (20.0 + wp * 72.0)
+                wp = (t_now * 4.6 + i * 0.26) % 1.0
+                wx = (-facing) * (20.0 + wp * 78.0)
                 wy = -size * 0.35 + (i - 1.5) * 15.0
-                wa = math.sin(wp * math.pi) * 0.36 * op
+                wa = math.sin(wp * math.pi) * (0.45 if pose == "dash" else 0.32) * op
                 cr.new_path()
                 cr.move_to(wx, wy)
-                cr.line_to(wx - facing * 24.0, wy + 2.0)
+                cr.line_to(wx - facing * (30.0 if pose == "dash" else 22.0), wy + 2.0)
                 cr.set_source_rgba(0.96, 0.97, 0.99, wa)
                 cr.set_line_width(1.6)
                 cr.set_line_cap(cairo.LINE_CAP_ROUND)
