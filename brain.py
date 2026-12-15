@@ -77,6 +77,7 @@ class DesktopBrain:
         self.active_kind: str = "general"
 
         # Internal character mood / utility state
+        self.next_attack = time.monotonic() + 20.0
         self.energy: float = 0.85
         self.curiosity: float = 0.65
         self.mood: str = "playful"
@@ -304,6 +305,14 @@ class DesktopBrain:
             self.user_idle_since = now
             self.energy = min(1.0, self.energy + 0.015)
             self.curiosity = min(1.0, self.curiosity + 0.01)
+
+    def attack_randomly(self, chaos: float) -> bool:
+        """Roll once per free action, with a separate cooldown after success."""
+        now = time.monotonic()
+        if chaos <= 0 or now < self.next_attack or random.random() >= 0.003 * chaos:
+            return False
+        self.next_attack = now + 65.0 - 0.5 * chaos
+        return True
 
     def decide_next_action(
         self,

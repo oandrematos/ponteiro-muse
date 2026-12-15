@@ -283,8 +283,8 @@ class CharacterPack:
         rot = tilt_rad + walk_tilt + sway_rot + extra_rot
 
         # Subtle neutral white wind streaks + anime speed afterimages during high-speed dash/dodge/fly
-        if pose in ("fly", "dash", "jump", "dodge", "fall") and speed_mag > 120.0 and op > 0.2:
-            if pose in ("dash", "dodge") and speed_mag > 260.0:
+        if pose in ("fly", "dash", "jump", "dodge", "fall", "chase", "punch") and speed_mag > 120.0 and op > 0.2:
+            if pose in ("dash", "dodge", "chase", "punch") and speed_mag > 260.0:
                 for gi, (goff, ga) in enumerate([(18.0, 0.22), (34.0, 0.11)]):
                     self._paint_sprite(cr, surf_a, key, size, ox - facing * goff, oy, rot, scale_x, scale_y, op * ga)
             cr.save()
@@ -370,7 +370,7 @@ class CharacterPack:
 
         # Comic impact burst at (0, 0) during punch or hit
         if pose in ("punch", "hit") and pose_p < 1.0:
-            burst_r = 16.0 + 34.0 * pose_p
+            burst_r = (24.0 + 66.0 * pose_p) if pose == "punch" else (16.0 + 34.0 * pose_p)
             ba = (1.0 - pose_p) * op
             cr.save()
             for i in range(10):
