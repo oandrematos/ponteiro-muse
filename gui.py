@@ -161,6 +161,17 @@ class ConfigWindow(Gtk.Window):
         self.chaos_scale.connect("value-changed", self.on_changed)
         grid.attach(self.chaos_scale, 1, 10, 1, 1)
 
+        self.extra_switches = {}
+        for row, (key, title) in enumerate((("notes_enabled", "Bilhetes da visão"),
+                                             ("sound_enabled", "Som")), start=11):
+            grid.attach(Gtk.Label(label=title, xalign=0), 0, row, 1, 1)
+            switch = Gtk.Switch()
+            switch.set_active(bool(self.cfg.get(key, False)))
+            switch.set_halign(Gtk.Align.START)
+            switch.connect("notify::active", self.on_changed)
+            grid.attach(switch, 1, row, 1, 1)
+            self.extra_switches[key] = switch
+
         self._loading = False
 
     def on_changed(self, *_args):
@@ -179,6 +190,9 @@ class ConfigWindow(Gtk.Window):
         self.cfg["cursor_physics"] = bool(self.phys_switch.get_active())
         self.cfg["ai_vision"] = bool(self.ai_switch.get_active())
         self.cfg["speech_bubbles"] = bool(self.bubble_switch.get_active())
+
+        for key, switch in self.extra_switches.items():
+            self.cfg[key] = switch.get_active()
 
         overlay.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         CONFIG_FILE.write_text(json.dumps(self.cfg, indent=2) + "\n")

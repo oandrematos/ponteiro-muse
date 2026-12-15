@@ -29,6 +29,7 @@ import characters  # noqa: E402
 import skeleton_rig  # noqa: E402
 import brain  # noqa: E402
 import speech_bubble  # noqa: E402
+import desktop_effects as effects  # noqa: E402
 try:
     from renderer3d.stage3d import Stage3DOverlay  # noqa: E402
 except Exception:
@@ -51,6 +52,8 @@ DEFAULT_CONFIG = {
     "chaos_level": 50,
     "ai_vision": True,
     "speech_bubbles": True,
+    "sound_enabled": False,
+    "notes_enabled": False,
     "trail": False,
 }
 
@@ -126,6 +129,7 @@ class EscapeMonitor:
     """Poll Escape on a dedicated X11 connection without grabbing the keyboard."""
     def __init__(self):
         self.sample = (0.0, False)
+        self.typing_until = 0.0
         self.stop = threading.Event()
         threading.Thread(target=self._poll, daemon=True).start()
 
@@ -148,6 +152,8 @@ class EscapeMonitor:
             code = x.XKeysymToKeycode(conn, 0xff1b)
             keys = (ctypes.c_ubyte * 32)()
             since = None
+            previous = 0
+            presses = []
             while code and not self.stop.is_set():
                 if not x.XQueryKeymap(conn, keys):
                     return
@@ -156,6 +162,13 @@ class EscapeMonitor:
                     since = now if since is None else since
                 else:
                     since = None
+                down = int.from_bytes(keys, "little") & ~(1 << code)
+                count = (down & ~previous).bit_count()
+                previous = down
+                if count:
+                    presses = [t for t in presses if now - t < 1.2] + [now] * count
+                    if len(presses) >= 5:
+                        self.typing_until = now + 12
                 self.sample = now, since is not None and now - since >= 1.2
                 self.stop.wait(0.03)
         finally:
@@ -181,6 +194,15 @@ class MusePointerOverlay(Gtk.Window):
         self.skel_rig = skeleton_rig.InvincibleRig()
         self.stage3d = None
         self.bubble = speech_bubble.ComicSpeechBubble()
+        self.note = effects.EdgeNote()
+        self.delivery = None
+        self.next_note = 0.0
+        self.focused = False
+        self.marks = set()
+        self.last_step = None
+        self.last_effect_pose = None
+        self.connect("destroy", self._dispose_effects)
+        self.connect("hide", self._clear_effects)
         self.facing = 1
         self.look_angle = 0.0
         self.load_style_surface()
@@ -322,6 +344,7 @@ class MusePointerOverlay(Gtk.Window):
 
     def wake_up(self):
         self.last_activity = time.time()
+        self.delivery = None
         self.flung_active = False
         self.auto_next_pose = self.auto_next_plat = None
         self.auto_active = False
@@ -424,6 +447,93 @@ class MusePointerOverlay(Gtk.Window):
     def _query_window_rect(self, win_id: str) -> tuple[int, int, int, int] | None:
         return self.brain.get_window_rect(win_id)
 
+    def _clear_effects(self, *_):
+        self.delivery = None
+        self.note.hide()
+        for mark in tuple(self.marks):
+            mark.destroy()
+
+    def _dispose_effects(self, *_):
+        self._clear_effects()
+        self.note.destroy()
+
+    def _cue(self, cue):
+        if self.cfg.get("sound_enabled") and not self.focused:
+            effects.play(cue)
+
+    def _effects(self):
+        pose = self.auto_pose
+        changed = pose != self.last_effect_pose
+        self.last_effect_pose = pose
+        if changed and pose in ("dash", "punch", "land"):
+            self._cue(pose)
+        if pose != "walk":
+            self.last_step = None
+        walking = pose == "walk" and (self.last_step is None or abs(self.mx - self.last_step) >= 34)
+        if walking or (changed and pose == "land"):
+            if walking:
+                self.last_step = self.mx
+            if len(self.marks) < 16 and self.get_screen().is_composited():
+                mark = effects.GroundMark(self.mx, self.my, not walking, self.facing)
+                self.marks.add(mark)
+                mark.connect("destroy", self.marks.discard)
+        if self.delivery and (pose != "fly" or self.brain.active_wid != self.delivery["window"]):
+            self.delivery = None
+            if not self.note.pin.get_active():
+                self.note.hide()
+        if self.delivery and self.delivery["carrying"]:
+            if not self.note.get_visible() or self.note.pin.get_active():
+                self.delivery = None
+            else:
+                self.note.place(self.mx + self.delivery["offset"], self.my + 8, self.area)
+
+    def _delivery_flight(self, now, x, y):
+        self.auto_tx, self.auto_ty = self.clamp_to_screen(x, y)
+        self.auto_pose, self.auto_start = "fly", now
+        self.auto_dur = max(.7, math.hypot(self.fx - self.auto_tx, self.fy - self.auto_ty) / 300)
+        self.auto_pause_until = 0
+        self.auto_next_pose = self.auto_next_plat = None
+
+    def _start_delivery(self, plan, now):
+        rect = self.brain.get_window_rect(plan["window"])
+        if not rect:
+            return False
+        x, y, w, h = rect
+        ox, oy, sw, sh = self.area
+        left, right = max(x, ox), min(x + w, ox + sw)
+        top, bottom = max(y, oy), min(y + h, oy + sh)
+        if right - left < self.note.WIDTH or bottom - top < 180:
+            return False
+        from_left = self.last_user_mx > (left + right) / 2
+        edge = ox if from_left else ox + sw
+        target = left + 148 if from_left else right - 148
+        self.delivery = dict(window=plan["window"], text=plan["note"], carrying=False,
+                             offset=-self.note.WIDTH // 2, target=(target, top + 100))
+        self._delivery_flight(now, edge, min(bottom - 60, top + 350))
+        return True
+
+    def _advance_delivery(self, now):
+        item = self.delivery
+        if not item:
+            return False
+        if (self.auto_pose != "fly" or self.brain.active_wid != item["window"]
+                or math.hypot(self.fx - self.auto_tx, self.fy - self.auto_ty) > 12):
+            self.delivery = None
+            if item["carrying"] and not self.note.pin.get_active():
+                self.note.hide()
+            return False
+        if not item["carrying"]:
+            item["carrying"] = True
+            self.note.present_note(item["text"], self.fx + item["offset"], self.fy + 8, self.area)
+            self._delivery_flight(now, *item["target"])
+        else:
+            self.delivery = None
+            self.next_note = time.monotonic() + 90
+            self.auto_pose, self.auto_start, self.auto_dur = "read", now, 2.5
+            self.vx = self.vy = 0
+            self._cue("note")
+        return True
+
     def pick_next_auto_action(self):
         now = time.time()
         scr = self.get_screen()
@@ -434,9 +544,12 @@ class MusePointerOverlay(Gtk.Window):
         self.auto_sx, self.auto_sy = self.clamp_to_screen(int(round(self.fx)), int(round(self.fy)))
         self.fx, self.fy = float(self.auto_sx), float(self.auto_sy)
 
+        if self._advance_delivery(now):
+            return
+
         if self.visual_plan:
             plan, self.visual_plan = self.visual_plan, None
-            if (self.ai_vision and self.auto_pose == "fly" and self.auto_next_pose == plan["action"]
+            if ((self.ai_vision or plan.get("quiet")) and self.auto_pose == "fly" and self.auto_next_pose == plan["action"]
                     and math.hypot(self.fx - self.auto_tx, self.fy - self.auto_ty) < 12):
                 self.auto_next_pose = None
                 self.auto_pose, self.auto_start, self.auto_dur = plan["action"], now, plan["dur"]
@@ -502,8 +615,12 @@ class MusePointerOverlay(Gtk.Window):
         plan = self.brain.decide_next_action(
             self.fx - ox, self.fy - oy, sw, sh, m, self.last_user_mx - ox, self.last_user_my - oy,
             origin=(ox, oy), desktop=(scr.get_width(), scr.get_height()), chaos=self.chaos_level,
-            ai_vision=self.ai_vision, anger=self.anger,
+            ai_vision=self.ai_vision, anger=self.anger, focused=self.focused,
+            notes=(self.cfg.get("notes_enabled", False) and not self.note.get_visible()
+                   and time.monotonic() >= self.next_note),
         )
+        if plan.get("note") and self._start_delivery(plan, now):
+            return
         plan["tx"] += ox
         plan["ty"] += oy
         if plan["platform"]:
@@ -511,7 +628,7 @@ class MusePointerOverlay(Gtk.Window):
             plat["x1"] += ox
             plat["x2"] += ox
             plat["y"] += oy
-        if plan.get("visual"):
+        if plan.get("visual") or plan.get("quiet"):
             self.visual_plan = plan
         elif self.speech_bubbles and plan.get("speech"):
             self.bubble.say(plan["speech"], duration=3.8)
@@ -547,6 +664,9 @@ class MusePointerOverlay(Gtk.Window):
             self.auto_next_plat = plat
 
     def check_idle(self):
+        self.note.expire()
+        if self.auto_active and self.get_visible() and self.animations:
+            self.brain.refresh_async(self.get_scale_factor() or 1)
         idle_sec = time.time() - self.last_activity
         if self.is_character_style() and self.permanent:
             if idle_sec > 4.0 and not self.auto_active and self.get_visible():
@@ -566,6 +686,7 @@ class MusePointerOverlay(Gtk.Window):
 
     def _calm(self, now):
         self.anger = 0.0
+        self.delivery = None
         self.visual_plan = None
         self.flung_active = False
         self.auto_next_pose = self.auto_next_plat = self.auto_win_id = None
@@ -587,7 +708,7 @@ class MusePointerOverlay(Gtk.Window):
         left, top, width, height = self.area
         inside = (left <= self.last_user_mx < left + width
                   and top <= self.last_user_my < top + height)
-        return (inside and self.cursor_physics and self.chaos_level > 0 and self.gdk_pointer is not None
+        return (not self.focused and inside and self.cursor_physics and self.chaos_level > 0 and self.gdk_pointer is not None
                 and not held and time.monotonic() - stamp < 0.2
                 and now >= self.calm_until and not self.cfg.get("read_only")
                 and not self.cfg.get("allowed_bounds")
@@ -710,6 +831,14 @@ class MusePointerOverlay(Gtk.Window):
             if self.auto_active:
                 if self._frame_counter % 60 == 0:
                     self.area = self.workarea(self.fx, self.fy)
+                focused = self.brain.in_focus(self.escape.typing_until)
+                if focused and not self.focused:
+                    self._calm(now)
+                    self.auto_dur = .3
+                    if not self.note.pin.get_active():
+                        self.note.hide()
+                    self.brain.pop_ai_plan()
+                self.focused = focused
                 allowed = self._physics_allowed(now)
                 held = self.escape.sample[1]
                 attacking = self.flung_active or self.auto_pose in ("angry", "chase", "grab_cursor", "punch")
@@ -971,6 +1100,7 @@ class MusePointerOverlay(Gtk.Window):
                         self.mx, self.my = nx, ny
                         pad, _, _ = self.win_metrics()
                         self.move(nx - pad, ny - pad)
+                self._effects()
                 if self.speech_bubbles:
                     self.bubble.update_position(self.mx, self.my, self.effective_size())
 
@@ -1053,6 +1183,11 @@ class MusePointerOverlay(Gtk.Window):
         self.cursor_physics = bool(self.cfg.get("cursor_physics", True))
         self.ai_vision = bool(self.cfg.get("ai_vision", True))
         self.speech_bubbles = bool(self.cfg.get("speech_bubbles", True))
+        if not self.ai_vision or not self.cfg.get("notes_enabled"):
+            self.note.hide()
+            self.delivery = None
+        if not self.animations or previous_style != self.style:
+            self._clear_effects()
         if not self.ai_vision:
             self.brain.pop_ai_plan()
         if self.chaos_level == 0 and self.auto_active:

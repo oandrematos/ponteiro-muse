@@ -80,10 +80,14 @@ class Cursor(unittest.TestCase):
             with patch.object(gui, "CONFIG_FILE", config), patch.object(gui, "send_reload") as reload_ipc:
                 win = gui.ConfigWindow()
                 self.addCleanup(win.destroy)
+                for switch in win.extra_switches.values():
+                    self.assertFalse(switch.get_active())
+                    switch.set_active(True)
                 win.chaos_scale.set_value(0)
                 reload_ipc.assert_called()
                 cfg = json.loads(config.read_text())
                 self.assertEqual(cfg["chaos_level"], 0)
+                self.assertTrue(cfg["notes_enabled"] and cfg["sound_enabled"])
                 with patch.object(overlay, "load_config", return_value=cfg):
                     w.reload_config()
                 self.assertFalse(w._physics_allowed(time.time()))
@@ -129,6 +133,85 @@ class Cursor(unittest.TestCase):
                     break
         self.assertEqual(w.auto_pose, "touch")
         self.assertLess(math.hypot(w.fx - 600, w.fy - 400), 12)
+
+    def test_focus_interrupts_grab(self):
+        w = self.w
+        self.grab()
+        prev = self.pos()
+        w.brain.active_kind = overlay.brain._classify_window("Reunião | Microsoft Teams")
+        w.on_anim_tick()
+        self.assertTrue(w.focused)
+        self.assertFalse(w._physics_allowed(time.time()))
+        self.assertEqual(self.pos(), prev)
+        self.assertEqual(w.auto_pose, "sit")
+        w.brain.active_kind = "general"
+        self.assertTrue(w.brain.in_focus(0))
+        w.pick_next_auto_action()
+        self.assertTrue(w.visual_plan["quiet"])
+        self.assertIn(w.auto_next_pose, ("peek", "read", "sit"))
+        with patch("time.monotonic", return_value=w.brain.focus_until + .1):
+            self.assertFalse(w.brain.in_focus(0))
+
+    def test_typing(self):
+        w = self.w
+        for key in "abcdef":
+            subprocess.run(["xdotool", "keydown", key], check=True)
+            time.sleep(.055)
+            subprocess.run(["xdotool", "keyup", key], check=True)
+        w.on_anim_tick()
+        self.assertTrue(w.focused)
+        self.assertGreater(w.escape.typing_until, time.monotonic() + 10)
+
+    def test_note(self):
+        w = self.w
+        w.brain.active_wid = "demo"
+        w.brain.windows = [dict(id="demo", x=50, y=40, w=1000, h=680,
+                                kind="general", active=True)]
+        w.brain._ai_pending_plan = dict(ts=time.time(), window="demo", action="read",
+                                        note="A tarefa terminou.")
+        with patch.object(w.brain, "trigger_vision_think_async"):
+            plan = w.brain.decide_next_action(600, 400, 1280, 900, 80, 620, 400, notes=True)
+        self.assertTrue(w._start_delivery(plan, time.time()))
+        for _ in range(2):
+            w.fx, w.fy = w.auto_tx, w.auto_ty
+            self.assertTrue(w._advance_delivery(time.time()))
+        self.assertEqual(w.note.label.get_text(), plan["note"])
+        self.assertIsNone(w.delivery)
+        w.note.pin.set_active(True)
+        w.note.deadline = 0
+        w.note.expire()
+        self.assertTrue(w.note.get_visible())
+        w.note.close_button.clicked()
+        self.assertFalse(w.note.get_visible())
+
+    def test_mark(self):
+        mark = overlay.effects.GroundMark(100, 100, True, 1)
+        self.addCleanup(mark.destroy)
+        mark.birth -= 1.5
+        self.assertTrue(mark.fade())
+        self.assertTrue(0 < overlay.Gtk.Widget.get_opacity(mark) < 1)
+        overlay.GLib.source_remove(mark.timer)
+        mark.birth -= 2
+        self.assertFalse(mark.fade())
+        self.assertFalse(mark.get_visible())
+
+    def test_sound(self):
+        w = self.w
+        with patch.object(overlay.effects, "play") as play:
+            w.auto_pose = "dash"
+            w._effects()
+            play.assert_not_called()
+            w.cfg["sound_enabled"] = True
+            w.auto_pose = "punch"
+            w._effects()
+            w._effects()
+            play.assert_called_once_with("punch")
+            w.focused = True
+            w._cue("note")
+            play.assert_called_once()
+        sounds = {overlay.effects.synthesize(k) for k in ("dash", "note", "land", "punch")}
+        self.assertEqual(len(sounds), 4)
+        self.assertTrue(all(any(buf) for buf in sounds))
 
     def test_grab_release(self):
         w = self.w

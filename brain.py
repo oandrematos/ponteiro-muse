@@ -60,6 +60,9 @@ def _load_gateway_token() -> str:
 
 def _classify_window(title: str) -> str:
     t = title.lower()
+    if any(k in t for k in ("google meet", "meet -", "zoom meeting", "zoom workplace",
+                             "microsoft teams", "reunião", "jitsi", "webex", "videoconferência")):
+        return "media"
     if any(k in t for k in ("code", "cursor", "antigravity", "vim", "nvim", "terminal", "bash", "zsh", "pycharm", "intellij")):
         return "work_code"
     if any(k in t for k in ("youtube", "netflix", "twitch", "prime video", "vlc", "mpv", "spotify")):
@@ -82,6 +85,7 @@ class DesktopBrain:
         self.active_wid: str | None = None
         self.active_title: str = ""
         self.active_kind: str = "general"
+        self.focus_until = 0.0
 
         # Internal character mood / utility state
         self.next_attack = time.monotonic() + 20.0
@@ -166,7 +170,7 @@ class DesktopBrain:
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def trigger_vision_think_async(self, anger: float = 0.0, event_hint: str = "", min_interval: float = 24.0):
+    def trigger_vision_think_async(self, anger: float = 0.0, event_hint: str = "", min_interval: float = 24.0, notes=False):
         """Capture tiny silent JPEG of screen and ask local freellmapi-v2 what Invincible should do/say."""
         now = time.time()
         with self._ai_lock:
@@ -209,6 +213,8 @@ class DesktopBrain:
                     except OSError:
                         pass
 
+            note_field = ('"note":"null ou um resumo útil de até 96 caracteres, apenas se houver algo especial, sem dados pessoais",'
+                          if notes else "")
             prompt = (
                 "Você é o Invincible (Mark Grayson) vivendo como um personagem animado na tela do computador do André. "
                 f"Janela ativa: '{title}' (tipo={kind}). Energia={energy}, Raiva={anger:.0f}/100, Recentes={recent}. "
@@ -218,6 +224,7 @@ class DesktopBrain:
                 "origem no canto superior esquerdo da imagem inteira. Sem alvo use null nos dois campos. "
                 "Olhe a tela (se houver imagem) e responda APENAS um JSON válido com:\n"
                 '{"action":"uma de [touch,walk,sit,hang,climb,peek,lean,read,curious,wave,hero_pose,cheer,laugh,shrug,salute,happy,sleep,fly,dash]",'
+                f"{note_field}"
                 '"x_pct":0.5,"y_pct":0.5,'
                 '"mood":"playful|curious|chill|excited|annoyed",'
                 '"speech":"fala curtíssima (máx 44 caracteres) em PT-BR natural e divertida reagindo ao que está na tela"}'
@@ -261,6 +268,9 @@ class DesktopBrain:
                             result = {"action": act, "mood": mood, "speech": speech, "ts": now, "window": window_id}
                             if b64_img:
                                 result["target"] = visual_target(parsed)
+                                note = parsed.get("note")
+                                if notes and isinstance(note, str) and note.strip().lower() not in ("", "null", "none"):
+                                    result["note"] = " ".join(note.split())[:96]
                             break
                 except Exception:
                     continue
@@ -324,6 +334,12 @@ class DesktopBrain:
             self.energy = min(1.0, self.energy + 0.015)
             self.curiosity = min(1.0, self.curiosity + 0.01)
 
+    def in_focus(self, typing_until):
+        now = time.monotonic()
+        if self.active_kind == "media":
+            self.focus_until = now + 12
+        return now < max(typing_until, self.focus_until)
+
     def update_mood(self, anger, distance, speed, dt):
         close = distance < 165
         petting = close and 0.8 < speed < 5.5
@@ -354,15 +370,20 @@ class DesktopBrain:
         user_my: float,
         ai_vision: bool = True,
         anger: float = 0.0,
-        origin=(0, 0), desktop=None, chaos=50,
+        origin=(0, 0), desktop=None, chaos=50, focused=False, notes=False,
     ) -> dict:
         now = time.time()
         user_idle = now - self.user_idle_since
         if chaos == 0:
             return dict(action="wave" if user_idle < 4 else "idle", tx=cx, ty=cy,
                         platform=None, travel="none", dur=3.0)
+        if focused:
+            self.pop_ai_plan()
+            edge = margin if cx < sw / 2 else sw - margin
+            return dict(action=random.choice(("read", "sit", "peek")), tx=edge,
+                        ty=sh - margin, travel="fly", platform=None, dur=6, quiet=True)
         if ai_vision:
-            self.trigger_vision_think_async(anger=anger)
+            self.trigger_vision_think_async(anger=anger, notes=notes)
 
         if self.recent_actions and self.recent_actions[-1] in ("sleep", "sit", "hero_pose", "lean"):
             self.energy = min(1.0, self.energy + 0.18)
@@ -388,6 +409,9 @@ class DesktopBrain:
         speech = None
         if (ai_vision and ai_plan and now - ai_plan["ts"] < 20
                 and ai_plan.get("window") == self.active_wid):
+            if notes and ai_plan.get("note") and self.active_wid:
+                return dict(action="read", tx=cx, ty=cy, platform=None, travel="none",
+                            dur=2, note=ai_plan["note"], window=self.active_wid)
             chosen = ai_plan["action"]
             speech = ai_plan.get("speech") or None
             if ai_plan.get("target") and desktop:
