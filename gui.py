@@ -65,9 +65,10 @@ class ConfigWindow(Gtk.Window):
         # 1. Style / Theme
         grid.attach(Gtk.Label(label="Estilo / Tema:", xalign=0), 0, 0, 1, 1)
         self.style_combo = Gtk.ComboBoxText()
-        self.style_ids = ["codex-black", "codex-white", "invincible-rig"]
+        self.style_ids = ["codex-black", "codex-white", "invincible-3d", "invincible-rig"]
         self.style_combo.append("codex-black", "Codex Preto (Padrão)")
         self.style_combo.append("codex-white", "Branco Moderno")
+        self.style_combo.append("invincible-3d", "Invincible (3D WebGL2 60fps)")
         self.style_combo.append("invincible-rig", "Invincible (Rig Esquelético 60fps)")
         for cid, cname in characters.list_character_packs():
             self.style_ids.append(cid)

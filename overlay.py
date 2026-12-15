@@ -26,6 +26,10 @@ import xcursor  # noqa: E402
 import invincible  # noqa: E402
 import characters  # noqa: E402
 import skeleton_rig  # noqa: E402
+try:
+    from renderer3d.stage3d import Stage3DOverlay  # noqa: E402
+except Exception:
+    Stage3DOverlay = None
 
 CONFIG_DIR = Path.home() / ".config" / "ponteiro-muse"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -119,6 +123,7 @@ class MusePointerOverlay(Gtk.Window):
         self.custom_cursor = None
         self.char_pack = None
         self.skel_rig = skeleton_rig.InvincibleRig()
+        self.stage3d = None
         self.facing = 1
         self.look_angle = 0.0
         self.load_style_surface()
@@ -213,7 +218,7 @@ class MusePointerOverlay(Gtk.Window):
         GLib.timeout_add(1000, self.check_idle)
 
     def is_character_style(self) -> bool:
-        return self.char_pack is not None or self.style in ("invincible", "invincible-rig")
+        return self.char_pack is not None or self.style in ("invincible", "invincible-rig", "invincible-3d")
 
     def win_metrics(self) -> tuple[int, int, int]:
         if self.is_character_style():
@@ -677,13 +682,23 @@ class MusePointerOverlay(Gtk.Window):
             return
         pack_ids = {pid for pid, _ in characters.list_character_packs()}
         if self.style in pack_ids:
+            if self.stage3d is not None:
+                self.stage3d.hide()
             try:
                 self.char_pack = characters.CharacterPack(self.style)
                 return
             except Exception:
                 self.char_pack = None
-        if self.style in ("invincible", "invincible-rig"):
+        if self.style in ("invincible", "invincible-rig", "invincible-3d"):
+            if self.style == "invincible-3d" and Stage3DOverlay is not None:
+                if self.stage3d is None:
+                    self.stage3d = Stage3DOverlay()
+                self.stage3d.show_all()
+            elif self.stage3d is not None:
+                self.stage3d.hide()
             return
+        if self.stage3d is not None:
+            self.stage3d.hide()
         themes = dict(xcursor.list_cursor_themes())
         cpath = themes.get(self.style)
         if cpath is None:
@@ -787,7 +802,17 @@ class MusePointerOverlay(Gtk.Window):
             spd_mag = math.hypot(self.vx, self.vy)
             cr.save()
             cr.translate(pad, pad)
-            if self.style == "invincible-rig":
+            if self.style == "invincible-3d":
+                if self.stage3d is not None:
+                    if not self.stage3d.get_visible():
+                        self.stage3d.show_all()
+                    self.stage3d.sync(
+                        self.mx, self.my, size, pose, pose_p,
+                        self.facing, self.vx, self.vy, self.tilt_rad, self.look_angle,
+                    )
+                cr.restore()
+                return True
+            elif self.style == "invincible-rig":
                 self.skel_rig.draw(
                     cr, size, now, op,
                     tilt_rad=self.tilt_rad, facing=self.facing, pose=pose, pose_p=pose_p,

@@ -145,17 +145,17 @@ class CharacterPack:
             return self.surfaces[pose], None, 0.0, pose
         if pose == "walk" and "walk" in self.animations:
             frames, fps = self.animations["walk"]
-            fpos = t_now * fps
-            i0 = int(fpos) % len(frames)
-            i1 = (i0 + 1) % len(frames)
-            return frames[i0], frames[i1], fpos - math.floor(fpos), "walk"
+            i0 = int(t_now * fps) % len(frames)
+            return frames[i0], None, 0.0, "walk"
+        if pose == "idle" and "idle" in self.animations:
+            frames, fps = self.animations["idle"]
+            i0 = int(t_now * fps) % len(frames)
+            return frames[i0], None, 0.0, "idle"
         if pose in ("fly", "idle", "jump", "flip", "fall", "dodge") and "fly" in self.animations:
             frames, fps = self.animations["fly"]
-            speed = fps * (1.35 if pose in ("fly", "jump", "dodge") else 0.72)
-            fpos = t_now * speed
-            i0 = int(fpos) % len(frames)
-            i1 = (i0 + 1) % len(frames)
-            return frames[i0], frames[i1], fpos - math.floor(fpos), "fly"
+            speed = fps * (1.25 if pose in ("fly", "jump", "dodge") else 0.78)
+            i0 = int(t_now * speed) % len(frames)
+            return frames[i0], None, 0.0, "fly"
 
         key = "stand" if pose in ("walk", "sit", "sleep", "wave") else "fly"
         surf = self.surfaces.get(key) or self.surfaces.get("fly") or next(iter(self.surfaces.values()))

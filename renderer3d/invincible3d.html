@@ -1,0 +1,623 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    overflow: hidden; background: transparent !important;
+  }
+  canvas { display: block; width: 100%; height: 100%; background: transparent !important; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "./node_modules/three/build/three.module.js"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- WebGL2 Transparent Renderer (RX 5600 Hardware Accelerated) ----------
+const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true, powerPreference: 'high-performance' });
+renderer.setClearColor(0x000000, 0);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(32, window.innerWidth / window.innerHeight, 0.1, 50);
+camera.position.set(0, 1.05, 4.9);
+camera.lookAt(0, 0.92, 0);
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ---------- Anime 3-Band Toon Gradient & Lighting ----------
+const gradData = new Uint8Array([95, 95, 95, 255, 195, 195, 195, 255, 255, 255, 255, 255]);
+const toonGrad = new THREE.DataTexture(gradData, 3, 1, THREE.RGBAFormat);
+toonGrad.minFilter = THREE.NearestFilter;
+toonGrad.magFilter = THREE.NearestFilter;
+toonGrad.needsUpdate = true;
+
+const keyLight = new THREE.DirectionalLight(0xffffff, 1.75);
+keyLight.position.set(2.5, 4.2, 4.0);
+scene.add(keyLight);
+
+const rimLight = new THREE.DirectionalLight(0x90d5ff, 0.85);
+rimLight.position.set(-3.0, 2.5, -2.5);
+scene.add(rimLight);
+
+scene.add(new THREE.HemisphereLight(0xeef6ff, 0x263248, 0.78));
+
+// ---------- Invincible Suit Materials (Cel-Shaded + Crisp Ink Outline) ----------
+function toonMat(hex, doubleSided = false) {
+  return new THREE.MeshToonMaterial({
+    color: hex,
+    gradientMap: toonGrad,
+    side: doubleSided ? THREE.DoubleSide : THREE.FrontSide,
+  });
+}
+
+const matBlue   = toonMat(0x0ea5e9);
+const matYellow = toonMat(0xfacc15);
+const matBlack  = toonMat(0x111827);
+const matSkin   = toonMat(0xf3c29b);
+const matWhite  = new THREE.MeshBasicMaterial({ color: 0xffffff });
+const matCape   = toonMat(0xf5c518, true);
+const matOutline = new THREE.MeshBasicMaterial({ color: 0x090d16, side: THREE.BackSide });
+
+// Chest canvas texture with iconic Invincible yellow upper panel + black 'i' emblem
+function makeTorsoTexture() {
+  const c = document.createElement('canvas');
+  c.width = 512; c.height = 512;
+  const ctx = c.getContext('2d');
+  // Base Invincible cyan-blue suit
+  ctx.fillStyle = '#0ea5e9';
+  ctx.fillRect(0, 0, 512, 512);
+  // Black side panels & waist V-belt
+  ctx.fillStyle = '#111827';
+  ctx.fillRect(0, 240, 95, 272);
+  ctx.fillRect(417, 240, 95, 272);
+  ctx.fillRect(0, 395, 512, 70);
+  // Front center is around u = 0.5 (x = 256)
+  // Yellow chest yoke
+  ctx.fillStyle = '#facc15';
+  ctx.beginPath();
+  ctx.moveTo(135, 35);
+  ctx.lineTo(377, 35);
+  ctx.lineTo(355, 235);
+  ctx.lineTo(256, 285);
+  ctx.lineTo(157, 235);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = '#090d16';
+  ctx.lineWidth = 7;
+  ctx.stroke();
+  // Iconic black 'i' emblem
+  ctx.fillStyle = '#0f172a';
+  ctx.beginPath();
+  ctx.arc(256, 108, 25, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.roundRect(236, 146, 40, 128, 10);
+  ctx.fill();
+  // Subtle comic muscle lines
+  ctx.strokeStyle = 'rgba(9,13,22,0.35)';
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(195, 195); ctx.quadraticCurveTo(225, 212, 245, 200);
+  ctx.moveTo(317, 195); ctx.quadraticCurveTo(287, 212, 267, 200);
+  ctx.stroke();
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+const matTorso = new THREE.MeshToonMaterial({ map: makeTorsoTexture(), gradientMap: toonGrad });
+
+// Helper: add mesh + crisp inverted-hull anime outline
+function addCelMesh(parent, geo, mat, outlineScale = 1.045) {
+  const m = new THREE.Mesh(geo, mat);
+  parent.add(m);
+  if (outlineScale > 1.0) {
+    const o = new THREE.Mesh(geo, matOutline);
+    o.scale.setScalar(outlineScale);
+    m.add(o);
+  }
+  return m;
+}
+
+// Sculpted Lathe helper (profile of [radius, y] pairs)
+function latheGeo(pts, segs = 18) {
+  return new THREE.LatheGeometry(pts.map(([r, y]) => new THREE.Vector2(r, y)), segs);
+}
+
+// ---------- Build Hierarchical 3D Humanoid Rig ----------
+const actor = new THREE.Group();
+scene.add(actor);
+
+const pelvis = new THREE.Group();
+pelvis.position.set(0, 0.98, 0);
+actor.add(pelvis);
+
+// Pelvis / superhero trunks
+const pelvisGeo = latheGeo([
+  [0.01, -0.14], [0.14, -0.10], [0.185, -0.02], [0.175, 0.08], [0.14, 0.12]
+], 20);
+pelvisGeo.scale(1.08, 1.0, 0.78);
+addCelMesh(pelvis, pelvisGeo, matBlack, 1.05);
+
+// Spine & Sculpted Muscular Torso
+const spine = new THREE.Group();
+spine.position.set(0, 0.08, 0);
+pelvis.add(spine);
+
+const torsoGeo = latheGeo([
+  [0.145, 0.00], [0.165, 0.14], [0.225, 0.34], [0.245, 0.46], [0.18, 0.54], [0.095, 0.57]
+], 24);
+torsoGeo.scale(1.10, 1.0, 0.72);
+// Rotate UV seam to the back so front chest 'i' (u=0.5) faces +Z!
+torsoGeo.rotateY(Math.PI / 2);
+addCelMesh(spine, torsoGeo, matTorso, 1.035);
+
+// Neck + Iconic Invincible Head
+const neck = new THREE.Group();
+neck.position.set(0, 0.56, 0.01);
+spine.add(neck);
+
+addCelMesh(neck, new THREE.CylinderGeometry(0.068, 0.082, 0.10, 14), matSkin, 1.05);
+
+const head = new THREE.Group();
+head.position.set(0, 0.17, 0.01);
+neck.add(head);
+
+// Sculpted Head: lower jaw (skin) + upper yellow mask
+const headShape = latheGeo([
+  [0.005, -0.135], [0.075, -0.12], [0.115, -0.05], [0.132, 0.03], [0.130, 0.11], [0.095, 0.165], [0.01, 0.185]
+], 22);
+headShape.scale(0.95, 1.0, 1.02);
+
+// Head texture: yellow cowl + exposed mouth/chin + dark hair hairline
+function makeHeadTexture() {
+  const c = document.createElement('canvas');
+  c.width = 512; c.height = 512;
+  const ctx = c.getContext('2d');
+  // Yellow mask base
+  ctx.fillStyle = '#facc15';
+  ctx.fillRect(0, 0, 512, 512);
+  // Black hair top cap (top of UV)
+  ctx.fillStyle = '#111827';
+  ctx.fillRect(0, 0, 512, 130);
+  // Exposed jaw/mouth opening around front (u=0.5, bottom half)
+  ctx.fillStyle = '#f3c29b';
+  ctx.beginPath();
+  ctx.ellipse(256, 390, 92, 95, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#090d16';
+  ctx.lineWidth = 6;
+  ctx.stroke();
+  // Confident comic smile/determined mouth
+  ctx.strokeStyle = '#1f2937';
+  ctx.lineWidth = 5;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(232, 378);
+  ctx.quadraticCurveTo(256, 388, 282, 375);
+  ctx.stroke();
+  // Nose hint
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(256, 336); ctx.lineTo(260, 350); ctx.lineTo(252, 354);
+  ctx.stroke();
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+headShape.rotateY(Math.PI / 2);
+const matHead = new THREE.MeshToonMaterial({ map: makeHeadTexture(), gradientMap: toonGrad });
+addCelMesh(head, headShape, matHead, 1.04);
+
+// Iconic White Angled Goggles
+function addGoggle(side) {
+  const g = new THREE.Group();
+  g.position.set(side * 0.052, 0.025, 0.118);
+  g.rotation.y = side * 0.24;
+  g.rotation.z = side * 0.16;
+  const lensGeo = new THREE.SphereGeometry(0.044, 14, 10);
+  lensGeo.scale(1.18, 0.72, 0.32);
+  const frame = new THREE.Mesh(lensGeo, matBlack);
+  frame.scale.set(1.16, 1.22, 0.9);
+  g.add(frame);
+  const lens = new THREE.Mesh(lensGeo, matWhite);
+  lens.position.z = 0.008;
+  g.add(lens);
+  head.add(g);
+}
+addGoggle(-1);
+addGoggle(1);
+
+// Spiky Black Mark Grayson Hair Tufts
+const hairGroup = new THREE.Group();
+hairGroup.position.set(0, 0.145, -0.01);
+head.add(hairGroup);
+const tuftSpecs = [
+  [0.0, 0.04, 0.03, 0.12, 0.09, 0.12, 0.15, 0],
+  [-0.07, 0.03, 0.04, 0.07, 0.09, 0.07, 0.35, 0.45],
+  [0.07, 0.03, 0.04, 0.07, 0.09, 0.07, 0.35, -0.45],
+  [0.0, 0.05, -0.06, 0.11, 0.08, 0.10, -0.35, 0],
+  [0.03, 0.05, 0.09, 0.055, 0.07, 0.055, 0.65, -0.2],
+];
+for (const [x, y, z, sx, sy, sz, rx, rz] of tuftSpecs) {
+  const tg = new THREE.ConeGeometry(1.0, 1.6, 10);
+  const tm = new THREE.Mesh(tg, matBlack);
+  tm.position.set(x, y, z);
+  tm.scale.set(sx, sy, sz);
+  tm.rotation.set(rx, 0, rz);
+  hairGroup.add(tm);
+}
+
+// ---------- Arms (Sculpted Shoulder + Bicep + Forearm + Yellow Glove Fist) ----------
+function makeArm(side) {
+  const sh = new THREE.Group();
+  sh.position.set(side * 0.255, 0.46, 0.0);
+  spine.add(sh);
+
+  // Seamless shoulder deltoid sphere
+  addCelMesh(sh, new THREE.SphereGeometry(0.088, 14, 12), matBlue, 1.05);
+
+  const uArmGeo = latheGeo([
+    [0.062, -0.27], [0.076, -0.15], [0.080, -0.05], [0.072, 0.0]
+  ], 16);
+  addCelMesh(sh, uArmGeo, matBlue, 1.05);
+
+  const elb = new THREE.Group();
+  elb.position.set(0, -0.27, 0);
+  sh.add(elb);
+  addCelMesh(elb, new THREE.SphereGeometry(0.064, 12, 10), matBlue, 1.05);
+
+  // Forearm (upper blue + lower yellow superhero glove)
+  const fBlueGeo = latheGeo([[0.056, -0.13], [0.065, -0.04], [0.060, 0.0]], 16);
+  addCelMesh(elb, fBlueGeo, matBlue, 1.05);
+  const fYelGeo = latheGeo([[0.046, -0.26], [0.058, -0.15], [0.060, -0.12]], 16);
+  addCelMesh(elb, fYelGeo, matYellow, 1.05);
+
+  // Sculpted Fist (yellow glove)
+  const hand = new THREE.Group();
+  hand.position.set(0, -0.285, 0.01);
+  elb.add(hand);
+  const fistGeo = new THREE.SphereGeometry(0.062, 14, 12);
+  fistGeo.scale(0.92, 1.15, 0.95);
+  addCelMesh(hand, fistGeo, matYellow, 1.06);
+
+  return { sh, elb, hand };
+}
+const lArm = makeArm(-1);
+const rArm = makeArm(1);
+
+// ---------- Legs (Sculpted Thigh + Knee + Calf + Yellow Boot) ----------
+function makeLeg(side) {
+  const hip = new THREE.Group();
+  hip.position.set(side * 0.115, -0.07, 0.0);
+  pelvis.add(hip);
+
+  addCelMesh(hip, new THREE.SphereGeometry(0.092, 14, 12), matBlue, 1.05);
+
+  const thighGeo = latheGeo([
+    [0.074, -0.37], [0.095, -0.20], [0.104, -0.06], [0.090, 0.0]
+  ], 16);
+  addCelMesh(hip, thighGeo, matBlue, 1.05);
+
+  const knee = new THREE.Group();
+  knee.position.set(0, -0.37, 0);
+  hip.add(knee);
+  addCelMesh(knee, new THREE.SphereGeometry(0.075, 12, 10), matBlue, 1.05);
+
+  // Upper shin (blue) + Yellow Superhero Boot
+  const shinBlue = latheGeo([[0.068, -0.16], [0.078, -0.05], [0.072, 0.0]], 16);
+  addCelMesh(knee, shinBlue, matBlue, 1.05);
+  const bootShaft = latheGeo([[0.056, -0.37], [0.072, -0.22], [0.074, -0.15]], 16);
+  addCelMesh(knee, bootShaft, matYellow, 1.05);
+
+  const foot = new THREE.Group();
+  foot.position.set(0, -0.38, 0.04);
+  knee.add(foot);
+  const footGeo = new THREE.CapsuleGeometry(0.052, 0.11, 8, 12);
+  footGeo.rotateX(Math.PI / 2);
+  footGeo.scale(1.0, 0.78, 1.0);
+  addCelMesh(foot, footGeo, matYellow, 1.05);
+
+  return { hip, knee, foot };
+}
+const lLeg = makeLeg(-1);
+const rLeg = makeLeg(1);
+
+// ---------- Real 3D Verlet Cloth Cape (6x9 Mesh Grid!) ----------
+const CW = 6, CH = 9;
+const capeNodes = [];
+for (let y = 0; y < CH; y++) {
+  for (let x = 0; x < CW; x++) {
+    const u = x / (CW - 1) - 0.5;
+    const v = y / (CH - 1);
+    const px = u * (0.38 + v * 0.34);
+    const py = 1.48 - v * 1.05;
+    const pz = -0.18 - v * 0.16;
+    capeNodes.push({
+      p: new THREE.Vector3(px, py, pz),
+      old: new THREE.Vector3(px, py, pz),
+      pinned: y === 0,
+      u, v
+    });
+  }
+}
+
+const capeGeo = new THREE.BufferGeometry();
+const capePos = new Float32Array(CW * CH * 3);
+const capeIdx = [];
+for (let y = 0; y < CH - 1; y++) {
+  for (let x = 0; x < CW - 1; x++) {
+    const a = y * CW + x, b = a + 1, c = a + CW, d = c + 1;
+    capeIdx.push(a, c, b, b, c, d);
+  }
+}
+capeGeo.setAttribute('position', new THREE.BufferAttribute(capePos, 3));
+capeGeo.setIndex(capeIdx);
+const capeMesh = new THREE.Mesh(capeGeo, matCape);
+scene.add(capeMesh);
+
+// Punch 3D shockwave ring
+const ringGeo = new THREE.TorusGeometry(0.28, 0.032, 10, 28);
+const ringMat = new THREE.MeshBasicMaterial({ color: 0xfde047, transparent: true, opacity: 0.0 });
+const punchRing = new THREE.Mesh(ringGeo, ringMat);
+scene.add(punchRing);
+
+// ---------- State Received from Python Overlay IPC ----------
+const state = {
+  pose: 'idle',
+  pose_p: 0.0,
+  facing: 1,
+  vx: 0,
+  vy: 0,
+  tilt: 0,
+  look: 0,
+};
+
+window.updateState = function(s) {
+  if (s.pose !== undefined) state.pose = s.pose;
+  if (s.pose_p !== undefined) state.pose_p = s.pose_p;
+  if (s.facing !== undefined) state.facing = s.facing;
+  if (s.vx !== undefined) state.vx = s.vx;
+  if (s.vy !== undefined) state.vy = s.vy;
+  if (s.tilt !== undefined) state.tilt = s.tilt;
+  if (s.look !== undefined) state.look = s.look;
+};
+
+// Smoothly interpolated joint targets
+const J = {
+  yaw: 0.45, pitch: 0.0, roll: 0.0, py: 0.98,
+  spineX: 0.0, spineY: 0.0, headX: 0.0, headY: 0.0,
+  lShX: 0.15, lShZ: 0.18, lElbX: -0.35,
+  rShX: -0.15, rShZ: -0.18, rElbX: -0.35,
+  lHipX: 0.08, lKneeX: 0.18,
+  rHipX: -0.08, rKneeX: 0.14,
+};
+
+function lerp(a, b, k) { return a + (b - a) * Math.min(1, k); }
+
+const tmpV = new THREE.Vector3();
+let lastTime = performance.now();
+
+function animate(nowMs) {
+  requestAnimationFrame(animate);
+  const dt = Math.min(0.04, Math.max(0.004, (nowMs - lastTime) / 1000));
+  lastTime = nowMs;
+  const t = nowMs / 1000;
+
+  const p = state.pose;
+  const spd = Math.min(1.0, Math.hypot(state.vx, state.vy) / 380.0);
+  const targetYaw = state.facing >= 0 ? 0.58 : -0.58;
+
+  // Target 3D pose angles (natural superhero anatomy!)
+  const T = {
+    yaw: targetYaw, pitch: 0.0, roll: 0.0, py: 0.98 + Math.sin(t * 3.0) * 0.06,
+    spineX: 0.06, spineY: 0.0,
+    headX: state.look * 0.45, headY: state.facing * -0.15,
+    lShX: 0.15, lShZ: 0.22, lElbX: -0.45,
+    rShX: -0.15, rShZ: -0.22, rElbX: -0.45,
+    lHipX: 0.10, lKneeX: 0.22,
+    rHipX: -0.08, rKneeX: 0.14,
+  };
+
+  if (p === 'fly' || p === 'dodge') {
+    T.yaw = state.facing >= 0 ? 1.12 : -1.12;
+    T.pitch = 0.65 + spd * 0.45;
+    T.roll = -state.facing * 0.14;
+    T.py = 1.02 + Math.sin(t * 4.2) * 0.05;
+    T.spineX = 0.18;
+    T.headX = -0.55 - spd * 0.25;
+    // Iconic Invincible flight pose: one fist forward, one back, one knee tucked!
+    T.rShX = -2.55; T.rShZ = -0.12; T.rElbX = -0.15;
+    T.lShX = 0.55;  T.lShZ = 0.35;  T.lElbX = -0.75;
+    T.lHipX = -0.52 + Math.sin(t * 5.0) * 0.08; T.lKneeX = 0.95;
+    T.rHipX = 0.18 + Math.cos(t * 5.0) * 0.06;  T.rKneeX = 0.22;
+  } else if (p === 'walk') {
+    const w = t * 9.5;
+    const sw = Math.sin(w);
+    T.yaw = state.facing >= 0 ? 1.05 : -1.05;
+    T.py = 0.90 + Math.abs(sw) * 0.06;
+    T.spineX = 0.10;
+    T.spineY = sw * 0.14;
+    T.lShX = sw * 0.68; T.lShZ = 0.14; T.lElbX = -0.45 - Math.max(0, -sw) * 0.35;
+    T.rShX = -sw * 0.68; T.rShZ = -0.14; T.rElbX = -0.45 - Math.max(0, sw) * 0.35;
+    T.lHipX = -sw * 0.72; T.lKneeX = Math.max(0.05, Math.cos(w) * 0.85 + 0.20);
+    T.rHipX = sw * 0.72;  T.rKneeX = Math.max(0.05, -Math.cos(w) * 0.85 + 0.20);
+  } else if (p === 'punch') {
+    const lung = Math.sin(Math.min(1, state.pose_p) * Math.PI);
+    T.yaw = state.facing >= 0 ? 0.95 : -0.95;
+    T.spineX = 0.25 + lung * 0.18;
+    T.spineY = -0.45 - lung * 0.35;
+    T.rShX = -1.62; T.rShZ = -0.10; T.rElbX = -0.05;
+    T.lShX = 0.75;  T.lShZ = 0.35;  T.lElbX = -1.25;
+    T.rHipX = -0.48; T.rKneeX = 0.55;
+    T.lHipX = 0.42;  T.lKneeX = 0.28;
+  } else if (p === 'touch') {
+    T.yaw = state.facing >= 0 ? 0.90 : -0.90;
+    T.spineX = 0.24;
+    T.rShX = -1.15; T.rShZ = -0.08; T.rElbX = -0.08;
+    T.lShX = 0.40;  T.lShZ = 0.28;  T.lElbX = -0.55;
+  } else if (p === 'sit') {
+    const kick = Math.sin(t * 3.4) * 0.22;
+    T.yaw = state.facing >= 0 ? 0.55 : -0.55;
+    T.py = 0.62;
+    T.spineX = -0.06;
+    T.lHipX = -1.48; T.lKneeX = 1.48 + kick;
+    T.rHipX = -1.42; T.rKneeX = 1.42 - kick;
+    T.lShX = 0.28; T.lShZ = 0.26; T.lElbX = -0.25;
+    T.rShX = 0.22; T.rShZ = -0.26; T.rElbX = -0.35;
+  } else if (p === 'hang') {
+    const sw = Math.sin(t * 2.6) * 0.12;
+    T.yaw = state.facing >= 0 ? 0.35 : -0.35;
+    T.py = 0.58;
+    T.roll = sw;
+    T.lShX = -3.05; T.lShZ = 0.16; T.lElbX = -0.12;
+    T.rShX = -3.00; T.rShZ = -0.16; T.rElbX = -0.12;
+    T.lHipX = 0.14; T.lKneeX = 0.48;
+    T.rHipX = -0.10; T.rKneeX = 0.24;
+  } else if (p === 'climb') {
+    const cl = Math.sin(t * 7.5);
+    T.yaw = state.facing >= 0 ? 1.25 : -1.25;
+    T.spineX = 0.15;
+    T.lShX = -2.1 + cl * 0.65; T.lElbX = -0.75;
+    T.rShX = -2.1 - cl * 0.65; T.rElbX = -0.75;
+    T.lHipX = -0.65 - cl * 0.5; T.lKneeX = 1.15;
+    T.rHipX = -0.65 + cl * 0.5; T.rKneeX = 1.15;
+  } else if (p === 'sleep') {
+    T.yaw = state.facing >= 0 ? 0.75 : -0.75;
+    T.pitch = 1.38;
+    T.py = 0.46 + Math.sin(t * 1.8) * 0.015;
+    T.lShX = -1.1; T.lElbX = -1.25;
+    T.rShX = -0.9; T.rElbX = -1.35;
+    T.lHipX = -0.65; T.lKneeX = 1.25;
+    T.rHipX = -0.52; T.rKneeX = 1.10;
+  } else if (p === 'wave') {
+    T.yaw = 0.22 * state.facing;
+    T.rShX = -2.55; T.rShZ = -0.35 + Math.sin(t * 11.0) * 0.32; T.rElbX = -0.55;
+    T.lShX = 0.20;  T.lShZ = 0.24; T.lElbX = -0.40;
+  } else if (p === 'jump') {
+    T.yaw = state.facing >= 0 ? 0.85 : -0.85;
+    T.pitch = 0.22;
+    T.rShX = -2.3; T.rElbX = -0.35;
+    T.lShX = 0.55; T.lElbX = -0.85;
+    T.lHipX = -0.85; T.lKneeX = 1.35;
+    T.rHipX = 0.28;  T.rKneeX = 0.45;
+  }
+
+  const blend = 1.0 - Math.exp(-(p === 'punch' || p === 'dodge' ? 18.0 : 10.5) * dt);
+  for (const k in J) J[k] = lerp(J[k], T[k], blend);
+
+  // Apply to 3D skeleton
+  const flipRot = p === 'flip' ? state.pose_p * Math.PI * 2 : 0;
+  actor.rotation.set(J.pitch + flipRot, J.yaw, J.roll + state.tilt * 0.35);
+  pelvis.position.y = J.py;
+  spine.rotation.set(J.spineX, J.spineY, 0);
+  head.rotation.set(J.headX, J.headY, 0);
+
+  lArm.sh.rotation.set(J.lShX, 0, J.lShZ);
+  lArm.elb.rotation.set(J.lElbX, 0, 0);
+  rArm.sh.rotation.set(J.rShX, 0, J.rShZ);
+  rArm.elb.rotation.set(J.rElbX, 0, 0);
+
+  lLeg.hip.rotation.set(J.lHipX, 0, 0.04);
+  lLeg.knee.rotation.set(J.lKneeX, 0, 0);
+  rLeg.hip.rotation.set(J.rHipX, 0, -0.04);
+  rLeg.knee.rotation.set(J.rKneeX, 0, 0);
+
+  actor.updateMatrixWorld(true);
+
+  // ---------- Update 3D Verlet Cloth Cape ----------
+  const windX = -state.vx * 0.008 + Math.sin(t * 5.2) * 0.55;
+  const windZ = -(p === 'fly' || p === 'dodge' ? 3.2 : 1.1) + Math.cos(t * 4.1) * 0.45;
+  const gravY = -4.2 - state.vy * 0.004;
+
+  for (let i = 0; i < capeNodes.length; i++) {
+    const n = capeNodes[i];
+    if (n.pinned) {
+      tmpV.set(n.u * 0.38, 0.50, -0.145);
+      spine.localToWorld(tmpV);
+      n.p.copy(tmpV);
+      n.old.copy(tmpV);
+    } else {
+      const vx = (n.p.x - n.old.x) * 0.90;
+      const vy = (n.p.y - n.old.y) * 0.90;
+      const vz = (n.p.z - n.old.z) * 0.90;
+      n.old.copy(n.p);
+      n.p.x += vx + windX * dt * dt * 2.2;
+      n.p.y += vy + gravY * dt * dt * 1.4;
+      n.p.z += vz + windZ * dt * dt * 1.8;
+    }
+  }
+
+  // Distance constraints (3 iterations)
+  const restV = 0.135;
+  for (let iter = 0; iter < 3; iter++) {
+    for (let y = 0; y < CH; y++) {
+      for (let x = 0; x < CW; x++) {
+        const idx = y * CW + x;
+        const a = capeNodes[idx];
+        if (y + 1 < CH) {
+          const b = capeNodes[idx + CW];
+          const dx = b.p.x - a.p.x, dy = b.p.y - a.p.y, dz = b.p.z - a.p.z;
+          const d = Math.hypot(dx, dy, dz) || 0.001;
+          const diff = (d - restV) / d;
+          if (!a.pinned) { a.p.x += dx * diff * 0.5; a.p.y += dy * diff * 0.5; a.p.z += dz * diff * 0.5; }
+          if (!b.pinned) { b.p.x -= dx * diff * (a.pinned ? 1.0 : 0.5); b.p.y -= dy * diff * (a.pinned ? 1.0 : 0.5); b.p.z -= dz * diff * (a.pinned ? 1.0 : 0.5); }
+        }
+        if (x + 1 < CW) {
+          const b = capeNodes[idx + 1];
+          const restH = (0.38 + (y / (CH - 1)) * 0.34) / (CW - 1);
+          const dx = b.p.x - a.p.x, dy = b.p.y - a.p.y, dz = b.p.z - a.p.z;
+          const d = Math.hypot(dx, dy, dz) || 0.001;
+          const diff = (d - restH) / d;
+          if (!a.pinned && !b.pinned) {
+            a.p.x += dx * diff * 0.5; a.p.y += dy * diff * 0.5; a.p.z += dz * diff * 0.5;
+            b.p.x -= dx * diff * 0.5; b.p.y -= dy * diff * 0.5; b.p.z -= dz * diff * 0.5;
+          }
+        }
+      }
+    }
+  }
+
+  for (let i = 0; i < capeNodes.length; i++) {
+    capePos[i * 3]     = capeNodes[i].p.x;
+    capePos[i * 3 + 1] = capeNodes[i].p.y;
+    capePos[i * 3 + 2] = capeNodes[i].p.z;
+  }
+  capeGeo.attributes.position.needsUpdate = true;
+  capeGeo.computeVertexNormals();
+
+  // Punch shockwave ring
+  if (p === 'punch' && state.pose_p < 1.0) {
+    rArm.hand.getWorldPosition(punchRing.position);
+    punchRing.scale.setScalar(0.5 + state.pose_p * 1.9);
+    punchRing.rotation.y = J.yaw;
+    ringMat.opacity = (1.0 - state.pose_p) * 0.92;
+  } else {
+    ringMat.opacity = 0.0;
+  }
+
+  renderer.render(scene, camera);
+}
+
+requestAnimationFrame(animate);
+</script>
+</body>
+</html>

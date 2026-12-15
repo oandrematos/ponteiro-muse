@@ -1,0 +1,76 @@
+{
+  "id": "invincible-2d",
+  "name": "Invincible (2D Frame-a-Frame)",
+  "default_size": 115,
+  "animations": {
+    "fly": {
+      "frames": [
+        "fly_0.png",
+        "fly_1.png",
+        "fly_2.png",
+        "fly_3.png"
+      ],
+      "fps": 10.0
+    },
+    "idle": {
+      "frames": [
+        "idle_0.png",
+        "idle_1.png",
+        "idle_2.png",
+        "idle_3.png"
+      ],
+      "fps": 7.5
+    },
+    "walk": {
+      "frames": [
+        "walk_0.png",
+        "walk_1.png",
+        "walk_2.png",
+        "walk_3.png"
+      ],
+      "fps": 9.0
+    }
+  },
+  "hotspots": {
+    "fly": [
+      0.82,
+      0.34
+    ],
+    "idle": [
+      0.52,
+      0.92
+    ],
+    "stand": [
+      0.52,
+      0.92
+    ],
+    "walk": [
+      0.54,
+      0.95
+    ],
+    "sit": [
+      0.55,
+      0.72
+    ],
+    "hang": [
+      0.52,
+      0.08
+    ],
+    "climb": [
+      0.52,
+      0.5
+    ],
+    "punch": [
+      0.92,
+      0.34
+    ],
+    "touch": [
+      0.9,
+      0.32
+    ],
+    "sleep": [
+      0.5,
+      0.88
+    ]
+  }
+}

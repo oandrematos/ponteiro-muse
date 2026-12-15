@@ -5,3 +5,4 @@ __pycache__/
 *.png
 *.exe
 *.zb64
+node_modules/
