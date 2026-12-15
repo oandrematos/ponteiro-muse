@@ -193,11 +193,12 @@ class MusePointerOverlay(Gtk.Window):
         self.auto_win_rect = None
         self.auto_last_win_poll = 0.0
         self.auto_last_kind = ""
+        self.visual_plan = None
         self.brain = brain.DesktopBrain()
         self._frame_counter = 0
         self._mouse_near = False
         self._wave_cooldown_until = 0.0
-        self.anger = 0
+        self.anger = 0.0
         self.escape = EscapeMonitor()
         self.connect("destroy", lambda *_: self.escape.stop.set())
         self.calm_until = 0.0
@@ -218,6 +219,7 @@ class MusePointerOverlay(Gtk.Window):
         self.auto_pause_until = 0.0
 
         # Real 60fps 2D physics state (Celeste / Gnomelets / Shimeji)
+        self.area = self.workarea(init_x, init_y)
         self.fx = float(init_x)
         self.fy = float(init_y)
         self.vx = 0.0
@@ -323,6 +325,7 @@ class MusePointerOverlay(Gtk.Window):
         self.flung_active = False
         self.auto_next_pose = self.auto_next_plat = None
         self.auto_active = False
+        self.visual_plan = None
         self.auto_pose = None
         pad, ww, wh = self.win_metrics()
         if not self.get_visible():
@@ -341,6 +344,7 @@ class MusePointerOverlay(Gtk.Window):
             self.ensure_anim_loop()
 
     def set_virtual_pos(self, x: int, y: int):
+        self.area = self.workarea(x, y)
         x, y = self.clamp_to_screen(x, y)
         dx = x - self.mx
         dy = y - self.my
@@ -391,13 +395,31 @@ class MusePointerOverlay(Gtk.Window):
         self.ensure_anim_loop()
         return False
 
-    def clamp_to_screen(self, x: int, y: int) -> tuple[int, int]:
-        scr = self.get_screen()
-        sw, sh = scr.get_width(), scr.get_height()
+    def workarea(self, x, y):
+        monitor = self.get_display().get_monitor_at_point(int(x), int(y))
+        rect = monitor.get_workarea()
+        return rect.x, rect.y, rect.width, rect.height
+
+    def clamp_to_screen(self, x, y):
+        left, top, width, height = self.area
         m = int(self.effective_size() * 0.96) if self.is_character_style() else 16
-        cx = max(m, min(sw - m, int(x)))
-        cy = max(m, min(sh - m, int(y)))
-        return cx, cy
+        m = min(m, width // 2, height // 2)
+        return (max(left + m, min(left + width - m, int(x))),
+                max(top + m, min(top + height - m, int(y))))
+
+    def _steer(self, dx, dy, elapsed):
+        # Tangential acceleration fades near the endpoint. Brake before the boundary.
+        progress = min(1, max(0, elapsed / self.auto_dur))
+        bend = 4 * progress * (1 - progress) * min(1, math.hypot(dx, dy) / 180)
+        turn = bend * (1 if self.auto_sx < self.auto_tx else -1)
+        px, py = self.fx + self.vx * .22, self.fy + self.vy * .22
+        bx, by = self.clamp_to_screen(round(px), round(py))
+        return (-dy * turn * .95 + (bx - round(px)) * 28,
+                dx * turn * .95 + (by - round(py)) * 28)
+
+    @property
+    def pace(self):
+        return self.brain.pace(self.chaos_level)
 
     def _query_window_rect(self, win_id: str) -> tuple[int, int, int, int] | None:
         return self.brain.get_window_rect(win_id)
@@ -405,11 +427,25 @@ class MusePointerOverlay(Gtk.Window):
     def pick_next_auto_action(self):
         now = time.time()
         scr = self.get_screen()
-        sw, sh = scr.get_width(), scr.get_height()
+        self.area = self.workarea(self.fx, self.fy)
+        ox, oy, sw, sh = self.area
         m = int(self.effective_size() * 0.96) if self.is_character_style() else 60
         self.brain.refresh_async(self.get_scale_factor() or 1)
         self.auto_sx, self.auto_sy = self.clamp_to_screen(int(round(self.fx)), int(round(self.fy)))
         self.fx, self.fy = float(self.auto_sx), float(self.auto_sy)
+
+        if self.visual_plan:
+            plan, self.visual_plan = self.visual_plan, None
+            if (self.ai_vision and self.auto_pose == "fly" and self.auto_next_pose == plan["action"]
+                    and math.hypot(self.fx - self.auto_tx, self.fy - self.auto_ty) < 12):
+                self.auto_next_pose = None
+                self.auto_pose, self.auto_start, self.auto_dur = plan["action"], now, plan["dur"]
+                self.vx = self.vy = 0
+                if self.speech_bubbles and plan.get("speech"):
+                    self.bubble.say(plan["speech"], duration=3.8)
+                return
+            if self.auto_pose == "fly":
+                self.auto_next_pose = None
 
         # Transition smoothly through a brief superhero landing crouch before walking/sitting/sleeping!
         if self.auto_next_pose is not None:
@@ -436,11 +472,11 @@ class MusePointerOverlay(Gtk.Window):
                 self.auto_dur = max(1.0, min(2.8, abs(self.auto_tx - self.auto_sx) / 125.0))
             elif kind == "climb" and plat:
                 self.auto_tx = self.auto_sx
-                self.auto_ty = max(m, plat["y"])
+                self.auto_ty = max(oy + m, plat["y"])
                 self.auto_dur = max(1.0, min(2.4, abs(self.auto_ty - self.auto_sy) / 85.0))
             elif kind in ("sit", "hang", "sleep"):
                 self.auto_tx, self.auto_ty = self.auto_sx, self.auto_sy
-                self.auto_dur = random.uniform(2.8, 5.2)
+                self.auto_dur = random.uniform(2.8, 5.2) / self.pace
             else:
                 self.auto_tx, self.auto_ty = self.auto_sx, self.auto_sy
                 self.auto_dur = 1.4
@@ -459,14 +495,25 @@ class MusePointerOverlay(Gtk.Window):
         self.auto_win_rect = None
         if (self.last_user_mx >= 0 and self._physics_allowed(now)
                 and self.brain.attack_randomly(self.chaos_level)):
+            self.auto_tx, self.auto_ty = self.last_user_mx, self.last_user_my
             self.auto_pose, self.auto_start, self.auto_dur = "chase", now, 2.6
             self.auto_pause_until = 0.0
             return
         plan = self.brain.decide_next_action(
-            self.fx, self.fy, sw, sh, m, self.last_user_mx, self.last_user_my,
+            self.fx - ox, self.fy - oy, sw, sh, m, self.last_user_mx - ox, self.last_user_my - oy,
+            origin=(ox, oy), desktop=(scr.get_width(), scr.get_height()), chaos=self.chaos_level,
             ai_vision=self.ai_vision, anger=self.anger,
         )
-        if self.speech_bubbles and plan.get("speech"):
+        plan["tx"] += ox
+        plan["ty"] += oy
+        if plan["platform"]:
+            plat = plan["platform"]
+            plat["x1"] += ox
+            plat["x2"] += ox
+            plat["y"] += oy
+        if plan.get("visual"):
+            self.visual_plan = plan
+        elif self.speech_bubbles and plan.get("speech"):
             self.bubble.say(plan["speech"], duration=3.8)
         kind = plan["action"]
         plat = plan["platform"]
@@ -475,9 +522,11 @@ class MusePointerOverlay(Gtk.Window):
         self.auto_start = now
 
         if travel == "none":
+            if self.chaos_level == 0:
+                self.vx = self.vy = 0
             self.auto_pose = kind
             self.auto_tx, self.auto_ty = self.auto_sx, self.auto_sy
-            self.auto_dur = plan["dur"]
+            self.auto_dur = max(.72, plan["dur"] / self.pace)
         elif travel == "jump":
             self.auto_pose = "jump"
             self.auto_tx, self.auto_ty = self.clamp_to_screen(plan["tx"], plan["ty"])
@@ -493,7 +542,7 @@ class MusePointerOverlay(Gtk.Window):
             self.auto_tx, self.auto_ty = self.clamp_to_screen(plan["tx"], plan["ty"])
             dist = math.hypot(self.auto_tx - self.auto_sx, self.auto_ty - self.auto_sy)
             spd_ref = 460.0 if self.auto_pose == "dash" else 280.0
-            self.auto_dur = max(0.65, min(2.4, dist / spd_ref))
+            self.auto_dur = max(0.65, dist / spd_ref)
             self.auto_next_pose = kind if kind not in ("fly", "dash") else None
             self.auto_next_plat = plat
 
@@ -516,7 +565,8 @@ class MusePointerOverlay(Gtk.Window):
         return True
 
     def _calm(self, now):
-        self.anger = 0
+        self.anger = 0.0
+        self.visual_plan = None
         self.flung_active = False
         self.auto_next_pose = self.auto_next_plat = self.auto_win_id = None
         self.auto_pose = "sit"
@@ -534,7 +584,10 @@ class MusePointerOverlay(Gtk.Window):
 
     def _physics_allowed(self, now):
         stamp, held = self.escape.sample
-        return (self.cursor_physics and self.chaos_level > 0 and self.gdk_pointer is not None
+        left, top, width, height = self.area
+        inside = (left <= self.last_user_mx < left + width
+                  and top <= self.last_user_my < top + height)
+        return (inside and self.cursor_physics and self.chaos_level > 0 and self.gdk_pointer is not None
                 and not held and time.monotonic() - stamp < 0.2
                 and now >= self.calm_until and not self.cfg.get("read_only")
                 and not self.cfg.get("allowed_bounds")
@@ -545,7 +598,7 @@ class MusePointerOverlay(Gtk.Window):
         self.auto_next_pose, self.auto_next_plat = "laugh", None
         self.brain.next_attack = max(self.brain.next_attack, time.monotonic() + 15)
         self.flung_x, self.flung_y = self.last_user_mx, self.last_user_my
-        if self.anger >= 3 or random.random() < 0.35:
+        if self.anger >= 80 or random.random() < self.chaos_level * .007:
             self.auto_pose, self.auto_dur = "punch", 0.42
             angle = math.atan2(dy, dx) + random.uniform(-0.22, 0.22)
             self.flung_active = True
@@ -557,11 +610,12 @@ class MusePointerOverlay(Gtk.Window):
         else:
             self.auto_pose, self.auto_dur = "grab_cursor", random.uniform(1.2, 2.2)
             self.vx = self.vy = 0.0
-        self.anger = 0
+        self.anger = 0.0
 
     def _move_cursor(self, now, dt):
         screen = self.get_screen()
-        width, height = screen.get_width(), screen.get_height()
+        left, top, width, height = self.area
+        right, bottom = left + width - 1, top + height - 1
         if self.flung_active:
             if now >= self.flung_until:
                 self.flung_active = False
@@ -571,12 +625,12 @@ class MusePointerOverlay(Gtk.Window):
             self.flung_vy *= drag
             self.flung_x += self.flung_vx * dt
             self.flung_y += self.flung_vy * dt
-            if not 12 <= self.flung_x <= width - 12:
+            if not left + 12 <= self.flung_x <= right - 12:
                 self.flung_vx *= -0.86
-            if not 12 <= self.flung_y <= height - 12:
+            if not top + 12 <= self.flung_y <= bottom - 12:
                 self.flung_vy *= -0.86
-            self.flung_x = max(12, min(width - 12, self.flung_x))
-            self.flung_y = max(12, min(height - 12, self.flung_y))
+            self.flung_x = max(left + 12, min(right - 12, self.flung_x))
+            self.flung_y = max(top + 12, min(bottom - 12, self.flung_y))
         else:
             elapsed = now - self.auto_start
             if elapsed >= self.auto_dur:
@@ -589,8 +643,8 @@ class MusePointerOverlay(Gtk.Window):
             dy = self.fy - 35 + 22 * math.sin(angle) - self.flung_y
             max_step = min(9.0, 320 * dt)
             scale = min(1.0, max_step / max(1.0, math.hypot(dx, dy)))
-            self.flung_x = max(0, min(width - 1, self.flung_x + dx * scale))
-            self.flung_y = max(0, min(height - 1, self.flung_y + dy * scale))
+            self.flung_x = max(left, min(right, self.flung_x + dx * scale))
+            self.flung_y = max(top, min(bottom, self.flung_y + dy * scale))
         try:
             _, x, y, mask = screen.get_root_window().get_device_position(self.gdk_pointer)
             buttons = (Gdk.ModifierType.BUTTON1_MASK | Gdk.ModifierType.BUTTON2_MASK
@@ -654,6 +708,8 @@ class MusePointerOverlay(Gtk.Window):
         if self.is_character_style() and self.get_visible() and self.animations:
             keep_running = True
             if self.auto_active:
+                if self._frame_counter % 60 == 0:
+                    self.area = self.workarea(self.fx, self.fy)
                 allowed = self._physics_allowed(now)
                 held = self.escape.sample[1]
                 attacking = self.flung_active or self.auto_pose in ("angry", "chase", "grab_cursor", "punch")
@@ -681,8 +737,15 @@ class MusePointerOverlay(Gtk.Window):
                         # Preserve the original thresholds in pixels per 30 Hz sample.
                         uspd = math.hypot(dx_m, dy_m) / (30 * sample_dt)
                         self.last_user_mx, self.last_user_my = ux, uy
+                        allowed = self._physics_allowed(now)
+                        aimed = aimed and allowed
                         mdist = math.hypot(ux - self.fx, uy - self.fy)
                         self.brain.note_user_mouse_activity(uspd)
+                        if allowed:
+                            self.anger = self.brain.update_mood(self.anger, mdist, uspd, min(.1, sample_dt))
+                            if self.auto_pose in ("idle", "sit", "read", "hero_pose") and mdist < 165 and uspd > 7 and self.anger >= 8:
+                                self.auto_pose = "shrug" if self.anger >= 30 else "curious"
+                                self.auto_start, self.auto_dur = now, 1.1
                         self._mouse_near = mdist < 340.0
                         if mdist < 320.0:
                             dx_u = (ux - self.fx) * self.facing
@@ -692,7 +755,6 @@ class MusePointerOverlay(Gtk.Window):
                                 self.facing = 1 if ux >= self.fx else -1
                                 # Gentle cursor approach calms anger & triggers friendly wave/smile
                                 if now >= self.calm_until and mdist < 165.0 and 0.8 < uspd < 5.5 and self.auto_pose in ("sit", "idle", "hero_pose") and now > self._wave_cooldown_until:
-                                    self.anger = max(0, self.anger - 1)
                                     self._wave_cooldown_until = now + 7.5
                                     self.auto_pose = random.choice(("wave", "happy", "salute"))
                                     self.auto_start = now
@@ -703,9 +765,13 @@ class MusePointerOverlay(Gtk.Window):
                             self.look_angle *= 0.90
 
                         # DIRECT PHYSICAL HIT: user slammed cursor into Invincible!
-                        if aimed and mdist < 64.0 and uspd > 13.0 and now > self.hit_cooldown_until and self.auto_pose not in ("angry", "chase", "punch"):
+                        if (allowed and self.anger >= 78 - .36 * self.chaos_level
+                                and self.auto_pose in ("curious", "shrug", "idle", "sit", "read") and mdist < 165):
+                            self.auto_next_pose = self.auto_win_id = None
+                            self.auto_pose, self.auto_start, self.auto_dur = "angry", now, .60
+                        elif aimed and mdist < 64.0 and uspd > 13.0 and now > self.hit_cooldown_until and self.auto_pose not in ("angry", "chase", "punch"):
                             self.hit_cooldown_until = now + 0.65
-                            self.anger = min(4, self.anger + 1)
+                            self.anger = min(100.0, self.anger + 34)
                             self.auto_next_pose = None
                             self.auto_win_id = None
                             self.auto_pose = "hit"
@@ -718,7 +784,7 @@ class MusePointerOverlay(Gtk.Window):
                             self.facing = -1 if self.vx > 0 else 1
                             if self.speech_bubbles:
                                 lines = ["Ei! Olha esse mouse! 😠", "Ai! Para de me bater!", "Opa, calma aí! 💥"]
-                                self.bubble.say(lines[min(len(lines) - 1, self.anger - 1)], 2.4)
+                                self.bubble.say(lines[min(len(lines) - 1, int(self.anger // 34) - 1)], 2.4)
                         elif aimed and mdist < 85.0 and 7.0 < uspd <= 13.0 and now > self.dodge_cooldown_until and self.auto_pose not in ("hit", "angry", "chase", "punch"):
                             # Playful acrobatic dodge away from medium poke!
                             self.dodge_cooldown_until = now + 1.5
@@ -762,6 +828,9 @@ class MusePointerOverlay(Gtk.Window):
                         c_f = 6.8 if self.auto_pose in ("dash", "dodge") else 5.4
                         ax = k_f * (self.auto_tx - self.fx) - c_f * self.vx
                         ay = k_f * (self.auto_ty - self.fy) - c_f * self.vy
+                        curve_x, curve_y = self._steer(self.auto_tx - self.fx, self.auto_ty - self.fy, elapsed)
+                        ax += curve_x
+                        ay += curve_y
                         # Cap acceleration & speed so motion is always silky smooth
                         max_a = 2400.0 if self.auto_pose in ("dash", "dodge") else 1500.0
                         amag = math.hypot(ax, ay)
@@ -785,7 +854,7 @@ class MusePointerOverlay(Gtk.Window):
                         if (dist_rem < 12.0 and vmag < 160.0) or elapsed >= self.auto_dur + 1.2:
                             # ZERO teleport: keep exact continuous (fx, fy) and transition cleanly!
                             if self.auto_next_pose is None:
-                                self.auto_pause_until = now + random.uniform(0.35, 1.0)
+                                self.auto_pause_until = now + random.uniform(0.35, 1.0) / self.pace
                             self.pick_next_auto_action()
                     elif self.auto_pose == "hit":
                         # Knockback physics with air drag + gravity
@@ -794,7 +863,7 @@ class MusePointerOverlay(Gtk.Window):
                         self.fx += self.vx * dt_phys
                         self.fy += self.vy * dt_phys
                         if elapsed >= self.auto_dur:
-                            if self.anger >= 2 and allowed:
+                            if self.anger >= 78 - .36 * self.chaos_level and allowed:
                                 self.auto_pose = "angry"
                                 self.auto_start = now
                                 self.auto_dur = 0.60
@@ -808,6 +877,7 @@ class MusePointerOverlay(Gtk.Window):
                         if self.last_user_mx >= 0:
                             self.facing = 1 if self.last_user_mx >= self.fx else -1
                         if elapsed >= self.auto_dur:
+                            self.auto_sx, self.auto_tx = self.fx, self.last_user_mx
                             self.auto_pose = "chase"
                             self.auto_start = now
                             self.auto_dur = 2.6
@@ -817,8 +887,9 @@ class MusePointerOverlay(Gtk.Window):
                         ty = float(self.last_user_my if self.last_user_my >= 0 else self.fy)
                         dx_c, dy_c = tx - self.fx, ty - self.fy
                         dist_c = math.hypot(dx_c, dy_c) or 1.0
-                        self.vx += (dx_c / dist_c * 2400.0 - self.vx * 3.2) * dt_phys
-                        self.vy += (dy_c / dist_c * 2400.0 - self.vy * 3.2) * dt_phys
+                        curve_x, curve_y = self._steer(dx_c, dy_c, elapsed)
+                        self.vx += (curve_x + dx_c / dist_c * 2400.0 - self.vx * 3.2) * dt_phys
+                        self.vy += (curve_y + dy_c / dist_c * 2400.0 - self.vy * 3.2) * dt_phys
                         spd_c = math.hypot(self.vx, self.vy)
                         if spd_c > 880.0:
                             self.vx *= 880.0 / spd_c
@@ -831,7 +902,7 @@ class MusePointerOverlay(Gtk.Window):
                         if dist_c < 62.0:
                             self._catch_cursor(now, dx_c, dy_c)
                         elif elapsed >= self.auto_dur:
-                            self.anger = 0
+                            self.anger = 0.0
                             self.pick_next_auto_action()
                     elif self.auto_pose == "jump":
                         # Real parabolic gravity arc (g = 1350 px/s^2)
@@ -864,7 +935,7 @@ class MusePointerOverlay(Gtk.Window):
                             self.facing = 1 if self.vx > 0 else -1
                         if p >= 1.0:
                             self.vx, self.vy = 0.0, 0.0
-                            self.auto_pause_until = now + random.uniform(0.5, 1.4)
+                            self.auto_pause_until = now + random.uniform(0.5, 1.4) / self.pace
                             self.pick_next_auto_action()
                     else:
                         # Friction / aerodynamic settle for land, sit, hang, wave, hero_pose, sleep, flip
@@ -874,7 +945,7 @@ class MusePointerOverlay(Gtk.Window):
                         self.fy += self.vy * dt_phys
                         if elapsed >= self.auto_dur:
                             if self.auto_pose != "land":
-                                self.auto_pause_until = now + random.uniform(0.35, 1.1)
+                                self.auto_pause_until = now + random.uniform(0.35, 1.1) / self.pace
                             self.pick_next_auto_action()
 
                     # Strict full-sprite screen-border clamp with soft elastic bounce (NEVER exits screen!)
@@ -883,16 +954,19 @@ class MusePointerOverlay(Gtk.Window):
                     if hit_wall:
                         wall_spd = math.hypot(self.vx, self.vy)
                         if nx != int(round(self.fx)):
-                            self.vx *= -0.45
+                            self.vx *= -0.45 if self.auto_pose == "hit" else 0
                         if ny != int(round(self.fy)):
-                            self.vy *= -0.45
+                            self.vy *= -0.45 if self.auto_pose == "hit" else 0
                         if self.auto_pose == "hit" and wall_spd > 240.0:
                             self.auto_pose = "dizzy"
                             self.auto_start = now
                             self.auto_dur = 1.6
                             if self.speech_bubbles:
                                 self.bubble.say("Ai! Essa parede doeu! 😵", 2.5)
-                    self.fx, self.fy = float(nx), float(ny)
+                    if nx != round(self.fx):
+                        self.fx = float(nx)
+                    if ny != round(self.fy):
+                        self.fy = float(ny)
                     if nx != self.mx or ny != self.my:
                         self.mx, self.my = nx, ny
                         pad, _, _ = self.win_metrics()
@@ -965,6 +1039,7 @@ class MusePointerOverlay(Gtk.Window):
         self.custom_cursor = (surf, w, h, xhot, yhot, vis_h)
 
     def reload_config(self):
+        previous_style = self.style
         if self.flung_active or self.auto_pose in ("angry", "chase", "grab_cursor", "punch"):
             self._calm(time.time())
         self.cfg = load_config()
@@ -978,7 +1053,13 @@ class MusePointerOverlay(Gtk.Window):
         self.cursor_physics = bool(self.cfg.get("cursor_physics", True))
         self.ai_vision = bool(self.cfg.get("ai_vision", True))
         self.speech_bubbles = bool(self.cfg.get("speech_bubbles", True))
-        self.load_style_surface()
+        if not self.ai_vision:
+            self.brain.pop_ai_plan()
+        if self.chaos_level == 0 and self.auto_active:
+            self._calm(time.time())
+            self.auto_pose = "idle"
+        if self.char_pack is None or self.style != previous_style:
+            self.load_style_surface()
         pad, ww, wh = self.win_metrics()
         self.set_size_request(ww, wh)
         self.resize(ww, wh)
@@ -1043,7 +1124,7 @@ class MusePointerOverlay(Gtk.Window):
                 pose = "scroll"
                 pose_p = (now - self.scroll_pulse_start) / 0.25
             elif self.auto_active and self.auto_pose in (
-                "walk", "sit", "hang", "climb", "jump", "flip", "wave", "sleep",
+                "touch", "walk", "sit", "hang", "climb", "jump", "flip", "wave", "sleep",
                 "fly", "fall", "dodge", "dash", "land", "hero_pose", "hit", "dizzy",
                 "angry", "chase", "punch", "laugh", "curious", "happy", "peek",
                 "lean", "yawn", "grab_cursor", "read", "cheer", "shrug", "salute",

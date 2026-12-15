@@ -32,10 +32,17 @@ FREELMAPI_ENV = Path("/media/andre/Projects/Projetos/freellmapi/v2_router/.env")
 VISION_MODELS = ("google/gemma-4-31b-it", "gemini-3.6-flash", "qwen/qwen3.7-flash:free")
 
 VALID_AI_ACTIONS = {
-    "walk", "sit", "hang", "climb", "fly", "dash", "jump",
+    "touch", "walk", "sit", "hang", "climb", "fly", "dash", "jump",
     "wave", "hero_pose", "sleep", "flip", "peek", "lean",
     "read", "curious", "cheer", "laugh", "shrug", "salute", "happy",
 }
+
+
+def visual_target(data):
+    coords = data.get("x_pct"), data.get("y_pct")
+    if all(type(v) in (int, float) and 0 <= v <= 1 for v in coords):
+        return coords
+    return None
 
 
 def _load_gateway_token() -> str:
@@ -79,6 +86,7 @@ class DesktopBrain:
         # Internal character mood / utility state
         self.next_attack = time.monotonic() + 20.0
         self.energy: float = 0.85
+        self.boredom = 0.0
         self.curiosity: float = 0.65
         self.mood: str = "playful"
         self.recent_actions: deque[str] = deque(maxlen=6)
@@ -158,7 +166,7 @@ class DesktopBrain:
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def trigger_vision_think_async(self, anger: int = 0, event_hint: str = "", min_interval: float = 24.0):
+    def trigger_vision_think_async(self, anger: float = 0.0, event_hint: str = "", min_interval: float = 24.0):
         """Capture tiny silent JPEG of screen and ask local freellmapi-v2 what Invincible should do/say."""
         now = time.time()
         with self._ai_lock:
@@ -172,6 +180,7 @@ class DesktopBrain:
             self._last_ai_ts = now
 
         with self._lock:
+            window_id = self.active_wid
             title = self.active_title[:80]
             kind = self.active_kind
             energy = round(self.energy, 2)
@@ -187,7 +196,7 @@ class DesktopBrain:
                     subprocess.run(["scrot", "-o", tmp_path], stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=1.5)
                     if os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 0:
                         im = Image.open(tmp_path).convert("RGB")
-                        im.thumbnail((480, 270))
+                        im.thumbnail((768, 432))
                         buf = io.BytesIO()
                         im.save(buf, format="JPEG", quality=50)
                         b64_img = base64.b64encode(buf.getvalue()).decode("ascii")
@@ -202,10 +211,14 @@ class DesktopBrain:
 
             prompt = (
                 "Você é o Invincible (Mark Grayson) vivendo como um personagem animado na tela do computador do André. "
-                f"Janela ativa: '{title}' (tipo={kind}). Energia={energy}, Raiva={anger}, Recentes={recent}. "
+                f"Janela ativa: '{title}' (tipo={kind}). Energia={energy}, Raiva={anger:.0f}/100, Recentes={recent}. "
                 f"{('Evento agora: ' + event_hint + '. ') if event_hint else ''}"
+                "Escolha um elemento visível (ícone, botão, texto ou vídeo). Para sentar indique a borda superior, "
+                "para ler, espiar ou cutucar indique o centro. Use x_pct e y_pct entre 0 e 1, "
+                "origem no canto superior esquerdo da imagem inteira. Sem alvo use null nos dois campos. "
                 "Olhe a tela (se houver imagem) e responda APENAS um JSON válido com:\n"
-                '{"action":"uma de [walk,sit,hang,climb,peek,lean,read,curious,wave,hero_pose,cheer,laugh,shrug,salute,happy,sleep,fly,dash]",'
+                '{"action":"uma de [touch,walk,sit,hang,climb,peek,lean,read,curious,wave,hero_pose,cheer,laugh,shrug,salute,happy,sleep,fly,dash]",'
+                '"x_pct":0.5,"y_pct":0.5,'
                 '"mood":"playful|curious|chill|excited|annoyed",'
                 '"speech":"fala curtíssima (máx 44 caracteres) em PT-BR natural e divertida reagindo ao que está na tela"}'
             )
@@ -245,7 +258,9 @@ class DesktopBrain:
                         speech = str(parsed.get("speech", "")).strip()[:54]
                         mood = str(parsed.get("mood", "playful")).strip().lower()
                         if act in VALID_AI_ACTIONS:
-                            result = {"action": act, "mood": mood, "speech": speech, "ts": time.time()}
+                            result = {"action": act, "mood": mood, "speech": speech, "ts": now, "window": window_id}
+                            if b64_img:
+                                result["target"] = visual_target(parsed)
                             break
                 except Exception:
                     continue
@@ -273,7 +288,7 @@ class DesktopBrain:
                     return w["x"], w["y"], w["w"], w["h"]
         return None
 
-    def get_platforms(self, sw: int, sh: int, margin: int) -> list[dict]:
+    def get_platforms(self, sw: int, sh: int, margin: int, origin=(0, 0)) -> list[dict]:
         plats = [{
             "id": "dock",
             "x1": margin,
@@ -285,7 +300,10 @@ class DesktopBrain:
         }]
         with self._lock:
             wins = list(self.windows)
-        for w in wins:
+        for window in wins:
+            w = dict(window, x=window["x"] - origin[0], y=window["y"] - origin[1])
+            if w["y"] >= sh or w["y"] + w["h"] <= 0:
+                continue
             x1 = max(margin, w["x"] + 36)
             x2 = min(sw - margin, w["x"] + w["w"] - 36)
             py = max(margin, min(sh - margin - 20, w["y"]))
@@ -306,10 +324,21 @@ class DesktopBrain:
             self.energy = min(1.0, self.energy + 0.015)
             self.curiosity = min(1.0, self.curiosity + 0.01)
 
+    def update_mood(self, anger, distance, speed, dt):
+        close = distance < 165
+        petting = close and 0.8 < speed < 5.5
+        teasing = close and speed > 7
+        rate = 16 if teasing else -26 if petting else -4 if not close else -1
+        self.boredom = min(100, max(0, self.boredom + dt * (-12 if close else 2.5)))
+        return min(100.0, max(0.0, anger + rate * dt))
+
+    def pace(self, chaos):
+        return 1 + self.energy * (0.45 + chaos / 150) + self.boredom / 250
+
     def attack_randomly(self, chaos: float) -> bool:
         """Roll once per free action, with a separate cooldown after success."""
         now = time.monotonic()
-        if chaos <= 0 or now < self.next_attack or random.random() >= 0.003 * chaos:
+        if chaos <= 0 or now < self.next_attack or random.random() >= 0.003 * chaos * (1 + self.boredom / 200):
             return False
         self.next_attack = now + 65.0 - 0.5 * chaos
         return True
@@ -324,10 +353,14 @@ class DesktopBrain:
         user_mx: float,
         user_my: float,
         ai_vision: bool = True,
-        anger: int = 0,
+        anger: float = 0.0,
+        origin=(0, 0), desktop=None, chaos=50,
     ) -> dict:
         now = time.time()
         user_idle = now - self.user_idle_since
+        if chaos == 0:
+            return dict(action="wave" if user_idle < 4 else "idle", tx=cx, ty=cy,
+                        platform=None, travel="none", dur=3.0)
         if ai_vision:
             self.trigger_vision_think_async(anger=anger)
 
@@ -336,7 +369,7 @@ class DesktopBrain:
         else:
             self.energy = max(0.08, self.energy - 0.06)
 
-        plats = self.get_platforms(sw, sh, margin)
+        plats = self.get_platforms(sw, sh, margin, origin)
         active_plats = [p for p in plats if p["active"]]
         win_plats = [p for p in plats if p["id"] != "dock"]
         dock_plat = plats[0]
@@ -353,9 +386,21 @@ class DesktopBrain:
         # Check if Vision-LLM returned a fresh contextual plan!
         ai_plan = self.pop_ai_plan()
         speech = None
-        if ai_plan is not None and (now - ai_plan["ts"]) < 20.0:
+        if (ai_vision and ai_plan and now - ai_plan["ts"] < 20
+                and ai_plan.get("window") == self.active_wid):
             chosen = ai_plan["action"]
             speech = ai_plan.get("speech") or None
+            if ai_plan.get("target") and desktop:
+                px, py = ai_plan["target"]
+                tx = round(px * (desktop[0] - 1)) - origin[0]
+                ty = round(py * (desktop[1] - 1)) - origin[1]
+                if 0 <= tx < sw and 0 <= ty < sh:
+                    pose = chosen if chosen in ("sit", "peek", "read", "touch", "curious", "lean") else "curious"
+                    self.recent_actions.append(pose)
+                    return dict(action=pose, tx=tx, ty=ty, platform=None, travel="fly",
+                                dur=2.4, speech=speech, visual=True)
+            if chosen == "touch":
+                chosen = "curious"
         else:
             scores: dict[str, float] = {
                 "walk":      0.58 * self.energy + (0.18 if plat["id"] != "dock" else 0.05),
@@ -377,6 +422,8 @@ class DesktopBrain:
                 "sleep":     (0.88 if (user_idle > 22.0 or self.energy < 0.28) else 0.12),
                 "flip":      0.34 * self.energy,
             }
+            for action in ("dash", "fly", "jump", "walk"):
+                scores[action] += self.energy * chaos / 250 + self.boredom / 240
             for idx, act in enumerate(reversed(self.recent_actions)):
                 if act in scores:
                     scores[act] -= (0.55 / (idx + 1))

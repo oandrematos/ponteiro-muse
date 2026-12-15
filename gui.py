@@ -153,6 +153,14 @@ class ConfigWindow(Gtk.Window):
         self.bubble_switch.connect("notify::active", self.on_changed)
         grid.attach(self.bubble_switch, 1, 9, 1, 1)
 
+        grid.attach(Gtk.Label(label="Agressividade / Caos", xalign=0), 0, 10, 1, 1)
+        self.chaos_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        self.chaos_scale.set_value(self.cfg.get("chaos_level", 50))
+        self.chaos_scale.connect("format-value", lambda _, value: f"{value:.0f}%")
+        self.chaos_scale.set_tooltip_text("0% observa e acena · 50% equilibrado · 100% mais ativo")
+        self.chaos_scale.connect("value-changed", self.on_changed)
+        grid.attach(self.chaos_scale, 1, 10, 1, 1)
+
         self._loading = False
 
     def on_changed(self, *_args):
@@ -167,6 +175,7 @@ class ConfigWindow(Gtk.Window):
         self.cfg["alpha"] = round(self.alpha_scale.get_value(), 2)
         self.cfg["animations"] = bool(self.anim_switch.get_active())
         self.cfg["permanent"] = bool(self.perm_switch.get_active())
+        self.cfg["chaos_level"] = round(self.chaos_scale.get_value())
         self.cfg["cursor_physics"] = bool(self.phys_switch.get_active())
         self.cfg["ai_vision"] = bool(self.ai_switch.get_active())
         self.cfg["speech_bubbles"] = bool(self.bubble_switch.get_active())
