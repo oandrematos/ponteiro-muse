@@ -27,6 +27,7 @@ import invincible  # noqa: E402
 import characters  # noqa: E402
 import skeleton_rig  # noqa: E402
 import brain  # noqa: E402
+import speech_bubble  # noqa: E402
 try:
     from renderer3d.stage3d import Stage3DOverlay  # noqa: E402
 except Exception:
@@ -45,6 +46,9 @@ DEFAULT_CONFIG = {
     "glow": 0.75,
     "animations": True,
     "permanent": True,
+    "cursor_physics": True,
+    "ai_vision": True,
+    "speech_bubbles": True,
     "trail": False,
 }
 
@@ -121,10 +125,14 @@ class MusePointerOverlay(Gtk.Window):
         self.base_size = float(self.cfg.get("size", 34))
         self.style = str(self.cfg.get("style", "codex-black"))
         self.permanent = bool(self.cfg.get("permanent", True))
+        self.cursor_physics = bool(self.cfg.get("cursor_physics", True))
+        self.ai_vision = bool(self.cfg.get("ai_vision", True))
+        self.speech_bubbles = bool(self.cfg.get("speech_bubbles", True))
         self.custom_cursor = None
         self.char_pack = None
         self.skel_rig = skeleton_rig.InvincibleRig()
         self.stage3d = None
+        self.bubble = speech_bubble.ComicSpeechBubble()
         self.facing = 1
         self.look_angle = 0.0
         self.load_style_surface()
@@ -141,6 +149,14 @@ class MusePointerOverlay(Gtk.Window):
         self._frame_counter = 0
         self._mouse_near = False
         self._wave_cooldown_until = 0.0
+        self.anger = 0
+        self.hit_cooldown_until = 0.0
+        self.flung_active = False
+        self.flung_x = 0.0
+        self.flung_y = 0.0
+        self.flung_vx = 0.0
+        self.flung_vy = 0.0
+        self.flung_until = 0.0
         self.auto_start = 0.0
         self.auto_dur = 1.0
         self.auto_sx = init_x
@@ -376,11 +392,23 @@ class MusePointerOverlay(Gtk.Window):
                 self.auto_dur = 1.4
             return
 
+        # Wake up naturally with a stretch & yawn if he was sleeping
+        if self.auto_pose == "sleep":
+            self.auto_pose = "yawn"
+            self.auto_start = now
+            self.auto_dur = 1.25
+            self.auto_next_pose = None
+            self.auto_next_plat = None
+            return
+
         self.auto_win_id = None
         self.auto_win_rect = None
         plan = self.brain.decide_next_action(
-            self.fx, self.fy, sw, sh, m, self.last_user_mx, self.last_user_my
+            self.fx, self.fy, sw, sh, m, self.last_user_mx, self.last_user_my,
+            ai_vision=self.ai_vision, anger=self.anger,
         )
+        if self.speech_bubbles and plan.get("speech"):
+            self.bubble.say(plan["speech"], duration=3.8)
         kind = plan["action"]
         plat = plan["platform"]
         travel = plan["travel"]
@@ -478,32 +506,77 @@ class MusePointerOverlay(Gtk.Window):
         if self.is_character_style() and self.get_visible() and self.animations:
             keep_running = True
             if self.auto_active:
-                # 1. Mouse awareness: react to Andre's physical cursor (Gdk pointer is ALREADY logical coords!)
-                if self.gdk_pointer is not None and now - self.last_mouse_poll > 0.032:
+                # 0. Ballistic thrown-cursor physics (when Invincible punches Andre's cursor back!)
+                if self.flung_active and self.gdk_pointer is not None:
+                    scr = self.get_screen()
+                    sw, sh = scr.get_width(), scr.get_height()
+                    self.flung_vx *= (0.91 ** (dt_phys * 60.0))
+                    self.flung_vy *= (0.91 ** (dt_phys * 60.0))
+                    self.flung_x += self.flung_vx * dt_phys
+                    self.flung_y += self.flung_vy * dt_phys
+                    if self.flung_x < 12 or self.flung_x > sw - 12:
+                        self.flung_vx *= -0.62
+                        self.flung_x = max(12.0, min(float(sw - 12), self.flung_x))
+                    if self.flung_y < 12 or self.flung_y > sh - 12:
+                        self.flung_vy *= -0.62
+                        self.flung_y = max(12.0, min(float(sh - 12), self.flung_y))
+                    try:
+                        self.gdk_pointer.warp(scr, int(self.flung_x), int(self.flung_y))
+                        self.last_user_mx, self.last_user_my = int(self.flung_x), int(self.flung_y)
+                    except Exception:
+                        self.flung_active = False
+                    if now >= self.flung_until or math.hypot(self.flung_vx, self.flung_vy) < 65.0:
+                        self.flung_active = False
+
+                # 1. Mouse awareness + 2-way physical collision with Andre's cursor!
+                if self.gdk_pointer is not None and not self.flung_active and now - self.last_mouse_poll > 0.025:
                     self.last_mouse_poll = now
                     try:
                         _, ux, uy = self.gdk_pointer.get_position()
-                        mdist = math.hypot(ux - self.fx, uy - self.fy)
-                        uspd = math.hypot(ux - self.last_user_mx, uy - self.last_user_my) if self.last_user_mx >= 0 else 0.0
+                        dx_m = (ux - self.last_user_mx) if self.last_user_mx >= 0 else 0.0
+                        dy_m = (uy - self.last_user_my) if self.last_user_my >= 0 else 0.0
+                        uspd = math.hypot(dx_m, dy_m)
                         self.last_user_mx, self.last_user_my = ux, uy
+                        mdist = math.hypot(ux - self.fx, uy - self.fy)
                         self.brain.note_user_mouse_activity(uspd)
                         self._mouse_near = mdist < 340.0
                         if mdist < 320.0:
                             dx_u = (ux - self.fx) * self.facing
                             dy_u = uy - self.fy
                             self.look_angle = max(-0.55, min(0.55, math.atan2(dy_u, max(40.0, abs(dx_u)))))
-                            if mdist < 240.0 and self.auto_pose in ("sit", "idle", "wave", "sleep", "hero_pose"):
+                            if mdist < 240.0 and self.auto_pose in ("sit", "idle", "wave", "sleep", "hero_pose", "happy", "curious", "read"):
                                 self.facing = 1 if ux >= self.fx else -1
-                                # Friendly wave when cursor approaches gently!
-                                if mdist < 180.0 and uspd < 5.0 and self.auto_pose in ("sit", "idle", "hero_pose") and now > self._wave_cooldown_until:
-                                    self._wave_cooldown_until = now + 8.0
-                                    self.auto_pose = "wave"
+                                # Gentle cursor approach calms anger & triggers friendly wave/smile
+                                if mdist < 165.0 and 0.8 < uspd < 5.5 and self.auto_pose in ("sit", "idle", "hero_pose") and now > self._wave_cooldown_until:
+                                    self.anger = max(0, self.anger - 1)
+                                    self._wave_cooldown_until = now + 7.5
+                                    self.auto_pose = random.choice(("wave", "happy", "salute"))
                                     self.auto_start = now
-                                    self.auto_dur = 1.8
+                                    self.auto_dur = 1.9
+                                    if self.speech_bubbles:
+                                        self.bubble.say(random.choice(["E aí, chefe! 😄", "De boa por aqui!", "Opa! 👋"]), 2.6)
                         else:
                             self.look_angle *= 0.90
-                        if mdist < 82.0 and uspd > 7.5 and now > self.dodge_cooldown_until:
-                            # Playful acrobatic dodge away from fast cursor poke!
+
+                        # DIRECT PHYSICAL HIT: user slammed cursor into Invincible!
+                        if mdist < 64.0 and uspd > 13.0 and now > self.hit_cooldown_until and self.auto_pose not in ("angry", "chase", "punch"):
+                            self.hit_cooldown_until = now + 0.65
+                            self.anger = min(4, self.anger + 1)
+                            self.auto_next_pose = None
+                            self.auto_win_id = None
+                            self.auto_pose = "hit"
+                            self.auto_start = now
+                            self.auto_dur = 0.52
+                            ang = math.atan2(dy_m, dx_m) if uspd > 0.1 else math.atan2(self.fy - uy, self.fx - ux)
+                            imp = min(980.0, 420.0 + uspd * 14.0)
+                            self.vx = math.cos(ang) * imp
+                            self.vy = math.sin(ang) * imp - 120.0
+                            self.facing = -1 if self.vx > 0 else 1
+                            if self.speech_bubbles:
+                                lines = ["Ei! Olha esse mouse! 😠", "Ai! Para de me bater!", "Opa, calma aí! 💥"]
+                                self.bubble.say(lines[min(len(lines) - 1, self.anger - 1)], 2.4)
+                        elif mdist < 85.0 and uspd > 7.0 and uspd <= 13.0 and now > self.dodge_cooldown_until and self.auto_pose not in ("hit", "angry", "chase", "punch"):
+                            # Playful acrobatic dodge away from medium poke!
                             self.dodge_cooldown_until = now + 1.5
                             self.auto_pose = "dodge"
                             self.auto_next_pose = None
@@ -570,6 +643,68 @@ class MusePointerOverlay(Gtk.Window):
                             if self.auto_next_pose is None:
                                 self.auto_pause_until = now + random.uniform(0.35, 1.0)
                             self.pick_next_auto_action()
+                    elif self.auto_pose == "hit":
+                        # Knockback physics with air drag + gravity
+                        self.vx *= (0.94 ** (dt_phys * 60.0))
+                        self.vy = self.vy * (0.95 ** (dt_phys * 60.0)) + 480.0 * dt_phys
+                        self.fx += self.vx * dt_phys
+                        self.fy += self.vy * dt_phys
+                        if elapsed >= self.auto_dur:
+                            if self.anger >= 2 and self.cursor_physics:
+                                self.auto_pose = "angry"
+                                self.auto_start = now
+                                self.auto_dur = 0.60
+                                if self.speech_bubbles:
+                                    self.bubble.say("Ah é?! Agora você vai ver! 😤", 2.4)
+                            else:
+                                self.pick_next_auto_action()
+                    elif self.auto_pose == "angry":
+                        self.vx *= 0.80
+                        self.vy *= 0.80
+                        if self.last_user_mx >= 0:
+                            self.facing = 1 if self.last_user_mx >= self.fx else -1
+                        if elapsed >= self.auto_dur:
+                            self.auto_pose = "chase"
+                            self.auto_start = now
+                            self.auto_dur = 2.6
+                    elif self.auto_pose == "chase":
+                        # Furious pursuit of Andre's real cursor!
+                        tx = float(self.last_user_mx if self.last_user_mx >= 0 else self.fx)
+                        ty = float(self.last_user_my if self.last_user_my >= 0 else self.fy)
+                        dx_c, dy_c = tx - self.fx, ty - self.fy
+                        dist_c = math.hypot(dx_c, dy_c) or 1.0
+                        self.vx += (dx_c / dist_c * 2400.0 - self.vx * 3.2) * dt_phys
+                        self.vy += (dy_c / dist_c * 2400.0 - self.vy * 3.2) * dt_phys
+                        spd_c = math.hypot(self.vx, self.vy)
+                        if spd_c > 880.0:
+                            self.vx *= 880.0 / spd_c
+                            self.vy *= 880.0 / spd_c
+                        self.fx += self.vx * dt_phys
+                        self.fy += self.vy * dt_phys
+                        self.facing = 1 if dx_c >= 0 else -1
+                        self.tilt_target = max(-0.30, min(0.30, self.vy * 0.0004 * self.facing))
+                        self.last_move_ts = now
+                        if dist_c < 62.0:
+                            # PUNCH THE CURSOR AND SEND IT FLYING WITH REAL INERTIA!!
+                            self.auto_pose = "punch"
+                            self.auto_start = now
+                            self.auto_dur = 0.42
+                            self.anger = 0
+                            if self.cursor_physics:
+                                pang = math.atan2(dy_c, dx_c) + random.uniform(-0.22, 0.22)
+                                self.flung_active = True
+                                self.flung_x = tx
+                                self.flung_y = ty
+                                self.flung_vx = math.cos(pang) * 2600.0
+                                self.flung_vy = math.sin(pang) * 2100.0
+                                self.flung_until = now + 0.72
+                            self.auto_next_pose = "laugh"
+                            self.auto_next_plat = None
+                            if self.speech_bubbles:
+                                self.bubble.say(random.choice(["Toma! Hahaha 😂", "Mandei longe! 💥", "Não mexe comigo! 👊"]), 3.0)
+                        elif elapsed >= self.auto_dur:
+                            self.anger = 0
+                            self.pick_next_auto_action()
                     elif self.auto_pose == "jump":
                         # Real parabolic gravity arc (g = 1350 px/s^2)
                         self.vy += 1350.0 * dt_phys
@@ -616,15 +751,26 @@ class MusePointerOverlay(Gtk.Window):
 
                     # Strict full-sprite screen-border clamp with soft elastic bounce (NEVER exits screen!)
                     nx, ny = self.clamp_to_screen(int(round(self.fx)), int(round(self.fy)))
-                    if nx != int(round(self.fx)):
-                        self.vx *= -0.35
-                    if ny != int(round(self.fy)):
-                        self.vy *= -0.35
+                    hit_wall = (nx != int(round(self.fx))) or (ny != int(round(self.fy)))
+                    if hit_wall:
+                        wall_spd = math.hypot(self.vx, self.vy)
+                        if nx != int(round(self.fx)):
+                            self.vx *= -0.45
+                        if ny != int(round(self.fy)):
+                            self.vy *= -0.45
+                        if self.auto_pose == "hit" and wall_spd > 240.0:
+                            self.auto_pose = "dizzy"
+                            self.auto_start = now
+                            self.auto_dur = 1.6
+                            if self.speech_bubbles:
+                                self.bubble.say("Ai! Essa parede doeu! 😵", 2.5)
                     self.fx, self.fy = float(nx), float(ny)
                     if nx != self.mx or ny != self.my:
                         self.mx, self.my = nx, ny
                         pad, _, _ = self.win_metrics()
                         self.move(nx - pad, ny - pad)
+                if self.speech_bubbles:
+                    self.bubble.update_position(self.mx, self.my, self.effective_size())
 
         self._frame_counter += 1
         calm_idle = (
@@ -699,6 +845,9 @@ class MusePointerOverlay(Gtk.Window):
         self.base_size = float(self.cfg.get("size", 34))
         self.style = str(self.cfg.get("style", "codex-black"))
         self.permanent = bool(self.cfg.get("permanent", True))
+        self.cursor_physics = bool(self.cfg.get("cursor_physics", True))
+        self.ai_vision = bool(self.cfg.get("ai_vision", True))
+        self.speech_bubbles = bool(self.cfg.get("speech_bubbles", True))
         self.load_style_surface()
         pad, ww, wh = self.win_metrics()
         self.set_size_request(ww, wh)
@@ -763,7 +912,12 @@ class MusePointerOverlay(Gtk.Window):
             elif self.scroll_pulse_start > 0 and now - self.scroll_pulse_start < 0.25:
                 pose = "scroll"
                 pose_p = (now - self.scroll_pulse_start) / 0.25
-            elif self.auto_active and self.auto_pose in ("walk", "sit", "hang", "climb", "jump", "flip", "wave", "sleep", "fly", "fall", "dodge", "dash", "land", "hero_pose"):
+            elif self.auto_active and self.auto_pose in (
+                "walk", "sit", "hang", "climb", "jump", "flip", "wave", "sleep",
+                "fly", "fall", "dodge", "dash", "land", "hero_pose", "hit", "dizzy",
+                "angry", "chase", "punch", "laugh", "curious", "happy", "peek",
+                "lean", "yawn", "grab_cursor", "read", "cheer", "shrug", "salute",
+            ):
                 pose = self.auto_pose
                 pose_p = min(1.0, (now - self.auto_start) / max(0.1, self.auto_dur))
             elif now - self.last_move_ts < 0.15:

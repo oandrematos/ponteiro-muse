@@ -64,7 +64,14 @@ class CharacterPack:
         # Pre-scaled surface cache: (id(surf), target_px) -> (scaled_surf, sc)
         self._scaled_cache: dict[tuple[int, int], tuple[cairo.ImageSurface, float]] = {}
 
-        for pose_key in ("fly", "touch", "punch", "stand", "sit", "hang", "climb", "sleep", "land", "jump", "wave", "hero_pose", "dash", "dodge"):
+        all_pose_keys = (
+            "fly", "touch", "punch", "stand", "sit", "hang", "climb", "sleep",
+            "land", "jump", "wave", "hero_pose", "dash", "dodge",
+            "hit", "dizzy", "angry", "chase", "laugh", "curious", "happy",
+            "fall_panic", "peek", "lean", "yawn", "grab_cursor", "read",
+            "cheer", "shrug", "salute",
+        )
+        for pose_key in all_pose_keys:
             p = self.folder / f"{pose_key}.png"
             if p.is_file():
                 self.surfaces[pose_key] = cairo.ImageSurface.create_from_png(str(p))
@@ -141,11 +148,13 @@ class CharacterPack:
 
     def _pick_frames(self, pose: str, t_now: float) -> tuple[cairo.ImageSurface, cairo.ImageSurface | None, float, str]:
         """Return (surf_a, surf_b_or_None, frac, hotspot_key) for silky 60fps intra-cycle blending."""
+        if pose == "fall" and "fall_panic" in self.surfaces:
+            return self.surfaces["fall_panic"], None, 0.0, "fall_panic"
         if pose == "climb" and "climb" in self.animations:
             frames, fps = self.animations["climb"]
             i0 = int(t_now * fps) % len(frames)
             return frames[i0], None, 0.0, "climb"
-        if pose in ("touch", "punch", "sit", "hang", "climb", "sleep", "land", "jump", "wave", "hero_pose", "dash", "dodge") and pose in self.surfaces:
+        if pose in self.surfaces and pose not in ("fly", "walk", "idle", "stand"):
             return self.surfaces[pose], None, 0.0, pose
         if pose == "walk" and "walk" in self.animations:
             frames, fps = self.animations["walk"]
@@ -155,9 +164,9 @@ class CharacterPack:
             frames, fps = self.animations["idle"]
             i0 = int(t_now * fps) % len(frames)
             return frames[i0], None, 0.0, "idle"
-        if pose in ("fly", "idle", "jump", "flip", "fall", "dodge", "dash") and "fly" in self.animations:
+        if pose in ("fly", "idle", "jump", "flip", "fall", "dodge", "dash", "chase") and "fly" in self.animations:
             frames, fps = self.animations["fly"]
-            speed = fps * (1.35 if pose in ("fly", "dash", "jump", "dodge") else 0.78)
+            speed = fps * (1.45 if pose in ("fly", "dash", "chase", "jump", "dodge") else 0.78)
             i0 = int(t_now * speed) % len(frames)
             return frames[i0], None, 0.0, "fly"
 
@@ -172,7 +181,7 @@ class CharacterPack:
         if cached is not None:
             return cached
         sw, sh = surf.get_width(), surf.get_height()
-        ref_dim = max(sw, sh) if key in ("sleep", "fly", "dash") else sh
+        ref_dim = max(sw, sh) if key in ("sleep", "fly", "dash", "chase", "hit") else sh
         sc = target_px / float(max(1.0, ref_dim))
         nw, nh = max(1, int(round(sw * sc))), max(1, int(round(sh * sc)))
         out = cairo.ImageSurface(cairo.FORMAT_ARGB32, nw, nh)
@@ -242,11 +251,13 @@ class CharacterPack:
             if pose in ("land", "walk", "sit", "sleep"):
                 self.trigger_squash(1.24 if pose == "land" else 1.18, 0.78 if pose == "land" else 0.84)
                 self.spawn_dust(t_now, count=8 if pose == "land" else 5, y_off=0.0)
-            elif pose in ("jump", "dodge", "dash"):
+            elif pose in ("jump", "dodge", "dash", "chase"):
                 self.trigger_squash(0.82, 1.22)
                 self.spawn_sonic_ring(t_now, facing)
-            elif pose == "punch":
-                self.trigger_squash(1.18, 0.86)
+            elif pose in ("punch", "hit"):
+                self.trigger_squash(1.26 if pose == "hit" else 1.18, 0.76 if pose == "hit" else 0.86)
+                if pose == "hit":
+                    self.spawn_dust(t_now, count=7, y_off=-size * 0.35)
             elif pose == "touch":
                 self.trigger_squash(1.10, 0.92)
 
@@ -341,8 +352,24 @@ class CharacterPack:
                 cr.show_text("Z")
             cr.restore()
 
-        # Comic impact burst at (0, 0) during punch
-        if pose == "punch" and pose_p < 1.0:
+        # Spinning dizzy stars above head
+        if pose == "dizzy":
+            cr.save()
+            for si in range(3):
+                ang = t_now * 5.2 + si * (2.0 * math.pi / 3.0)
+                sx_p = math.cos(ang) * 22.0
+                sy_p = -size * 0.96 + math.sin(ang) * 6.5
+                cr.new_path()
+                cr.arc(sx_p, sy_p, 4.2, 0, 2 * math.pi)
+                cr.set_source_rgba(1.0, 0.88, 0.18, 0.95 * op)
+                cr.fill_preserve()
+                cr.set_source_rgba(0.08, 0.08, 0.12, 0.9 * op)
+                cr.set_line_width(1.2)
+                cr.stroke()
+            cr.restore()
+
+        # Comic impact burst at (0, 0) during punch or hit
+        if pose in ("punch", "hit") and pose_p < 1.0:
             burst_r = 16.0 + 34.0 * pose_p
             ba = (1.0 - pose_p) * op
             cr.save()

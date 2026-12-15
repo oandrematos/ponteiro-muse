@@ -129,6 +129,30 @@ class ConfigWindow(Gtk.Window):
         self.perm_switch.connect("notify::active", self.on_changed)
         grid.attach(self.perm_switch, 1, 6, 1, 1)
 
+        # 8. 2-way cursor physics (hit & fling)
+        grid.attach(Gtk.Label(label="Física c/ Cursor (bater/arremessar):", xalign=0), 0, 7, 1, 1)
+        self.phys_switch = Gtk.Switch()
+        self.phys_switch.set_active(bool(self.cfg.get("cursor_physics", True)))
+        self.phys_switch.set_halign(Gtk.Align.START)
+        self.phys_switch.connect("notify::active", self.on_changed)
+        grid.attach(self.phys_switch, 1, 7, 1, 1)
+
+        # 9. Vision-LLM AI (freellmapi)
+        grid.attach(Gtk.Label(label="IA c/ Visão de Tela (freellmapi):", xalign=0), 0, 8, 1, 1)
+        self.ai_switch = Gtk.Switch()
+        self.ai_switch.set_active(bool(self.cfg.get("ai_vision", True)))
+        self.ai_switch.set_halign(Gtk.Align.START)
+        self.ai_switch.connect("notify::active", self.on_changed)
+        grid.attach(self.ai_switch, 1, 8, 1, 1)
+
+        # 10. Comic speech bubbles
+        grid.attach(Gtk.Label(label="Balões de Fala HQ:", xalign=0), 0, 9, 1, 1)
+        self.bubble_switch = Gtk.Switch()
+        self.bubble_switch.set_active(bool(self.cfg.get("speech_bubbles", True)))
+        self.bubble_switch.set_halign(Gtk.Align.START)
+        self.bubble_switch.connect("notify::active", self.on_changed)
+        grid.attach(self.bubble_switch, 1, 9, 1, 1)
+
         self._loading = False
 
     def on_changed(self, *_args):
@@ -143,6 +167,9 @@ class ConfigWindow(Gtk.Window):
         self.cfg["alpha"] = round(self.alpha_scale.get_value(), 2)
         self.cfg["animations"] = bool(self.anim_switch.get_active())
         self.cfg["permanent"] = bool(self.perm_switch.get_active())
+        self.cfg["cursor_physics"] = bool(self.phys_switch.get_active())
+        self.cfg["ai_vision"] = bool(self.ai_switch.get_active())
+        self.cfg["speech_bubbles"] = bool(self.bubble_switch.get_active())
 
         overlay.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         CONFIG_FILE.write_text(json.dumps(self.cfg, indent=2) + "\n")
